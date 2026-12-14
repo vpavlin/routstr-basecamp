@@ -1,0 +1,925 @@
+//! What routstr_core does, apart from the Logos wiring: answer a chat request through a Routstr
+//! node (an OpenAI-compatible proxy, RIP-01), paid per request with Cashu e-cash in the `X-Cashu`
+//! header, over Tor. The node sends the change back in the same header; a lost change is asked
+//! for again at `/v1/balance/refund`.
+//!
+//! What this protects: the node learns neither who asks (Tor) nor an account (each request pays
+//! with fresh coins). What it does not: the node, and the provider behind it, read the prompt.
+//!
+//! The modules it uses (the wallet, Tor) sit behind [`Deps`], so the flow is tested with fakes
+//! here and wired to the real modules in glue.rs.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// The defaults: a Routstr node reachable as an onion service, and a sat mint it accepts. Each can
+/// be changed in config.json.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Config {
+    /// The node (https, or plain http at an onion address).
+    pub node: String,
+    /// The mint the wallet pays from; the node must list it in /v1/info.
+    pub mint: String,
+    pub unit: String,
+    /// The most one request may cost, in `unit`.
+    pub max_per_request: u64,
+    /// What the wallet grant asks for, per week.
+    pub weekly_limit: u64,
+    /// The answer length asked for when the app doesn't say (it bounds the prepayment).
+    pub default_max_tokens: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            node: "http://fm633miel2afheanqq4uxyilpw2gbwend5uyehhko7i63rvpywllryad.onion".into(),
+            mint: "https://mint.minibits.cash/Bitcoin".into(),
+            unit: "sat".into(),
+            max_per_request: 200,
+            weekly_limit: 1000,
+            default_max_tokens: 1024,
+        }
+    }
+}
+
+pub const MAX_TOKENS: u64 = 8192;
+pub const ROLES: [&str; 3] = ["system", "user", "assistant"];
+/// What the node may send back before it is parsed.
+pub const MAX_INFO_BYTES: usize = 1 << 20;
+pub const MAX_MODELS_BYTES: usize = 4 << 20;
+pub const MAX_ANSWER_BYTES: usize = 16 << 20;
+/// The node's price may move with the BTC rate between the model list and the answer.
+pub const TOLERANCE: u64 = 1;
+/// A payment left open this long is given up (the node keeps refunds for a while, not forever).
+pub const GIVE_UP_MS: u64 = 86_400_000;
+
+/// A node URL this connector may use: https to a public name, or plain http to an onion service.
+/// Nodes announce themselves on Nostr, where anyone can list `http://127.0.0.1` or a cloud
+/// metadata address, so a URL that points inside a network is refused.
+pub fn check_node(url: &str) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/');
+    let (scheme, rest) = url.split_once("://").ok_or("the node must be an https or onion URL")?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.contains('@') {
+        return Err("the node URL must not carry a user name".into());
+    }
+    let host = match host_port.rsplit_once(':') {
+        Some((h, p)) if !h.contains(']') || h.ends_with(']') => {
+            if p.parse::<u16>().is_err() {
+                return Err("bad port in the node URL".into());
+            }
+            h
+        }
+        _ => host_port,
+    }
+    .to_ascii_lowercase();
+    if host.is_empty() || !host.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-') {
+        return Err("the node must be named by a host name, not an address".into());
+    }
+    let onion = host.ends_with(".onion");
+    match scheme {
+        "http" if onion => {}
+        "https" => {}
+        _ => return Err("the node must be https, or plain http at an onion address".into()),
+    }
+    let last = host.rsplit('.').next().unwrap_or("");
+    let numeric = host.split('.').all(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit()));
+    let local = ["localhost", "local", "internal", "lan", "home", "arpa", "test", "invalid", "example"].contains(&last) || !host.contains('.');
+    if numeric || local || host.ends_with(".nip.io") || host.ends_with(".sslip.io") {
+        return Err("the node must be a public host".into());
+    }
+    Ok(url.to_string())
+}
+
+/// A model's price as the node lists it (`sats_pricing`): sats per token, and per request.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Price {
+    pub prompt: f64,
+    pub completion: f64,
+    pub request: f64,
+}
+
+impl Price {
+    fn from(v: &Value) -> Option<Price> {
+        let f = |k: &str| v[k].as_f64().filter(|x| x.is_finite() && *x >= 0.0);
+        Some(Price { prompt: f("prompt")?, completion: f("completion")?, request: f("request").unwrap_or(0.0) })
+    }
+
+    /// The fair cost of an answer with these counts, whole sats rounded up.
+    pub fn cost(&self, prompt: u64, completion: u64) -> u64 {
+        (prompt as f64 * self.prompt + completion as f64 * self.completion + self.request).ceil().max(0.0) as u64
+    }
+}
+
+/// A generous guess of the prompt's tokens (a token is rarely under three characters).
+pub fn prompt_tokens(body: &Value) -> u64 {
+    body["messages"].as_array().map_or(0, |ms| ms.iter().map(|m| m["content"].as_str().map_or(0, |c| c.chars().count() as u64).div_ceil(3) + 8).sum::<u64>()) + 16
+}
+
+/// What to pay up front: the most the answer can cost, with room for the node's rounding. Any
+/// excess comes back as change.
+pub fn prepay(p: Price, body: &Value) -> u64 {
+    let worst = p.cost(prompt_tokens(body), body["max_tokens"].as_u64().unwrap_or(MAX_TOKENS));
+    worst + worst / 10 + 1
+}
+
+/// The request as it leaves: an OpenAI chat request with text messages, without fields that
+/// identify the app or the user (`user`, metadata, ...). The node reads all of it.
+pub fn outgoing(input: &Value, default_max_tokens: u64) -> Result<Value, String> {
+    if input.get("tools").is_some_and(|t| !t.is_null() && t.as_array().is_none_or(|a| !a.is_empty())) || input.get("functions").is_some() {
+        return Err("tools are not supported by this connector yet".into());
+    }
+    let model = input["model"].as_str().filter(|m| !m.is_empty() && m.len() <= 128 && m.bytes().all(|c| c.is_ascii_graphic())).ok_or("model is needed")?;
+    let msgs = input["messages"].as_array().ok_or("messages are needed")?;
+    if msgs.is_empty() || msgs.iter().any(|m| !m["content"].is_string() || !m["role"].as_str().is_some_and(|r| ROLES.contains(&r))) {
+        return Err("messages must be system, user or assistant, with text content".into());
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("model".into(), model.into());
+    for (k, max) in [("temperature", 2.0), ("top_p", 1.0)] {
+        match input.get(k) {
+            None | Some(Value::Null) => {}
+            Some(v) => match v.as_f64() {
+                Some(x) if (0.0..=max).contains(&x) => {
+                    out.insert(k.into(), json!(x));
+                }
+                _ => return Err(format!("{k} must be a number from 0 to {max}")),
+            },
+        }
+    }
+    match input.get("stop") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s.len() <= 256 => {
+            out.insert("stop".into(), s.clone().into());
+        }
+        Some(Value::Array(a)) if a.len() <= 4 && a.iter().all(|s| s.as_str().is_some_and(|s| s.len() <= 256)) => {
+            out.insert("stop".into(), Value::Array(a.clone()));
+        }
+        _ => return Err("stop must be a string or up to four strings".into()),
+    }
+    out.insert("messages".into(), Value::Array(msgs.iter().map(|m| json!({ "role": m["role"], "content": m["content"] })).collect()));
+    let asked = match input.get("max_tokens").filter(|v| !v.is_null()).or(input.get("max_completion_tokens").filter(|v| !v.is_null())) {
+        None => default_max_tokens,
+        Some(v) => v.as_u64().ok_or("max_tokens must be a whole number")?,
+    };
+    // The node reserves for the longest answer allowed: always say how long that is.
+    out.insert("max_tokens".into(), asked.clamp(1, MAX_TOKENS).into());
+    out.insert("stream".into(), false.into());
+    Ok(Value::Object(out))
+}
+
+/// One HTTP answer.
+pub struct Answer {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Answer {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+}
+
+/// The modules routstr_core works through. Each call may block (it runs on a worker).
+pub trait Deps: Send + Sync {
+    /// Over Tor (tor_module).
+    fn http(&self, method: &str, url: &str, headers: &[(String, String)], body: &[u8], isolation: &str) -> Result<Answer, String>;
+    /// cashu_wallet_module calls, each answering its JSON (jobs waited for).
+    fn wallet(&self, method: &str, args: &[Value]) -> Result<Value, String>;
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct State {
+    pub grant: Option<String>,
+    pub requests: u64,
+    pub spent: u64,
+    pub overcharged: u64,
+    pub last_error: Option<String>,
+    /// Change the node handed back that the wallet hasn't taken in yet: token paid -> change.
+    pub unsettled: BTreeMap<String, String>,
+    /// For change still on its way after an answer: token paid -> (what was paid, the fair cost).
+    pub owed: BTreeMap<String, (u64, u64)>,
+}
+
+/// What the node offers, as last fetched.
+#[derive(Debug, Clone, Default)]
+pub struct Offer {
+    pub name: String,
+    pub mints: Vec<String>,
+    pub models: BTreeMap<String, (String, Price)>,
+}
+
+pub struct Engine<D: Deps> {
+    pub deps: D,
+    pub cfg: Config,
+    file: std::path::PathBuf,
+    pub st: Mutex<State>,
+    offer: Mutex<Option<(Offer, u64)>>,
+    /// The grant as the wallet last showed it (read on a worker; describe() must not wait).
+    pub grant_seen: Mutex<Value>,
+}
+
+const OFFER_MS: u64 = 600_000;
+
+fn norm_mint(u: &str) -> String {
+    u.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// A model an app can chat with: text in and out. Embeddings and image models are left out, and
+/// so are `e2ee-` models (they need the node's encrypted body protocol, not supported yet).
+fn chat_model(m: &Value) -> bool {
+    let id = m["id"].as_str().unwrap_or("");
+    let a = &m["architecture"];
+    let has = |k: &str| a[k].as_array().is_none_or(|v| v.iter().any(|x| x == "text"));
+    m["enabled"] != false && !id.is_empty() && !id.contains("embed") && !id.starts_with("e2ee-") && has("input_modalities") && has("output_modalities")
+}
+
+impl<D: Deps> Engine<D> {
+    pub fn open(deps: D, cfg: Config, file: std::path::PathBuf) -> Result<Self, String> {
+        let st: State = match std::fs::read(&file) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))?,
+            Err(_) => State::default(),
+        };
+        let e = Engine { deps, cfg, file, st: Mutex::new(st), offer: Mutex::new(None), grant_seen: Mutex::new(Value::Null) };
+        e.save()?;
+        Ok(e)
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let s = self.st.lock().unwrap().clone();
+        let tmp = self.file.with_extension("tmp");
+        {
+            use std::io::Write;
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(0o600);
+            }
+            let mut f = o.open(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(&serde_json::to_vec(&s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp, &self.file).map_err(|e| e.to_string())
+    }
+
+    fn fail(&self, what: String) {
+        eprintln!("[routstr] {what}");
+        self.note(|s| s.last_error = Some(what));
+    }
+
+    fn note(&self, f: impl FnOnce(&mut State)) {
+        f(&mut self.st.lock().unwrap());
+        let _ = self.save();
+    }
+
+    fn node(&self) -> Result<String, String> {
+        check_node(&self.cfg.node)
+    }
+
+    fn get(&self, path: &str, limit: usize) -> Result<Value, String> {
+        let a = self.deps.http("GET", &format!("{}{path}", self.node()?), &[], &[], "node")?;
+        if a.status != 200 {
+            return Err(format!("{path} answered {}", a.status));
+        }
+        if a.body.len() > limit {
+            return Err(format!("{path} is too large"));
+        }
+        serde_json::from_slice(&a.body).map_err(|e| format!("{path}: {e}"))
+    }
+
+    /// The node's name, mints and chat models (cached ten minutes).
+    pub fn offer(&self) -> Result<Offer, String> {
+        if let Some((o, at)) = self.offer.lock().unwrap().clone() {
+            if now_ms() - at < OFFER_MS {
+                return Ok(o);
+            }
+        }
+        let info = self.get("/v1/info", MAX_INFO_BYTES)?;
+        let list = self.get("/v1/models", MAX_MODELS_BYTES)?;
+        let mut o = Offer {
+            name: info["name"].as_str().unwrap_or("").chars().take(64).collect(),
+            mints: info["mints"].as_array().map(|a| a.iter().filter_map(|m| m.as_str().map(norm_mint)).collect()).unwrap_or_default(),
+            models: BTreeMap::new(),
+        };
+        for m in list["data"].as_array().or(list.as_array()).into_iter().flatten().filter(|m| chat_model(m)).take(2000) {
+            if let (Some(id), Some(p)) = (m["id"].as_str().filter(|i| i.len() <= 128 && i.bytes().all(|c| c.is_ascii_graphic())), Price::from(&m["sats_pricing"])) {
+                let name: String = m["name"].as_str().unwrap_or(id).chars().take(96).collect();
+                o.models.insert(id.to_string(), (name, p));
+            }
+        }
+        if !o.mints.contains(&norm_mint(&self.cfg.mint)) {
+            return Err(format!("the node doesn't take coins from {} (it takes {})", self.cfg.mint, o.mints.join(", ")));
+        }
+        *self.offer.lock().unwrap() = Some((o.clone(), now_ms()));
+        Ok(o)
+    }
+
+    /// Asks the wallet for the grant that pays for answers (the user approves it there).
+    pub fn ensure_grant(&self) -> Result<Value, String> {
+        let r = self.deps.wallet(
+            "request_grant",
+            &[json!(self.cfg.mint), json!(self.cfg.unit), json!(self.cfg.weekly_limit), json!("week"), json!("Pays Routstr AI nodes per answer, in sats")],
+        )?;
+        let g = &r["grant"];
+        self.note(|s| s.grant = g["id"].as_str().map(str::to_string));
+        Ok(g.clone())
+    }
+
+    fn grant_state(&self) -> Result<Value, String> {
+        let st = self.deps.wallet("status", &[])?;
+        let id = self.st.lock().unwrap().grant.clone();
+        Ok(st["grants"].as_array().and_then(|gs| gs.iter().find(|g| Some(g["id"].as_str().unwrap_or("")) == id.as_deref()).cloned()).unwrap_or(Value::Null))
+    }
+
+    /// Keeps things ready, on a worker: asks for the grant, sees whether the user approved it,
+    /// settles change left over, and learns the node's models. Returns whether all is ready.
+    pub fn refresh(&self) -> bool {
+        let mut ready = true;
+        if let Err(e) = self.offer() {
+            self.fail(format!("the node: {e}"));
+            ready = false;
+        }
+        let mut g = if self.st.lock().unwrap().grant.is_some() { self.grant_state().unwrap_or(Value::Null) } else { Value::Null };
+        // A grant for another mint or unit (config.json changed): ask for one that pays this node.
+        if !g.is_null() && (g["mint"].as_str().map(norm_mint) != Some(norm_mint(&self.cfg.mint)) || g["unit"].as_str() != Some(self.cfg.unit.as_str())) {
+            g = Value::Null;
+        }
+        if g.is_null() {
+            match self.ensure_grant() {
+                Ok(n) => g = n,
+                Err(e) => {
+                    self.fail(format!("the wallet: {e}"));
+                    return false;
+                }
+            }
+        }
+        *self.grant_seen.lock().unwrap() = g.clone();
+        let unsettled: Vec<(String, String)> = self.st.lock().unwrap().unsettled.clone().into_iter().collect();
+        for (t, c) in unsettled {
+            self.collect(&t, &c);
+        }
+        // Payments left open by a lost answer or a restart.
+        if let Ok(st) = self.deps.wallet("status", &[]) {
+            for p in st["pending"].as_array().into_iter().flatten() {
+                let age = now_ms().saturating_sub(p["at"].as_u64().unwrap_or(0));
+                if let Some(t) = p["token"].as_str().filter(|t| !self.st.lock().unwrap().unsettled.contains_key(*t)) {
+                    if age > GIVE_UP_MS {
+                        self.fail("gave up on a payment the node never settled".into());
+                        self.collect(t, "");
+                    } else if age > 600_000 {
+                        self.recover(t);
+                    }
+                }
+            }
+        }
+        g["state"] == "active" && ready
+    }
+
+    pub fn chat(&self, input: &Value) -> Result<Value, String> {
+        self.chat_cancellable(input, &|| false)
+    }
+
+    /// `cancelled` is asked before paying and before sending: a request stopped in time costs
+    /// nothing (the coins come back). Once sent, the node is paid; only the change returns.
+    pub fn chat_cancellable(&self, input: &Value, cancelled: &dyn Fn() -> bool) -> Result<Value, String> {
+        let body = outgoing(input, self.cfg.default_max_tokens)?;
+        let offer = self.offer()?;
+        let model = body["model"].as_str().ok_or("model is needed")?;
+        let price = offer.models.get(model).map(|m| m.1).ok_or_else(|| format!("the node has no model {model}"))?;
+        let grant = self.st.lock().unwrap().grant.clone().ok_or("set up the wallet grant first (Cashu Wallet → Apps)")?;
+        let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+        let mut need = prepay(price, &body);
+        if need > self.cfg.max_per_request {
+            return Err(format!("this could cost {need} {}; the limit per request is {}", self.cfg.unit, self.cfg.max_per_request));
+        }
+        // Reach the node before paying, on the circuit the request will use: a fresh onion circuit
+        // sometimes fails to build, and failing here costs nothing.
+        let iso = {
+            let mut b = [0u8; 8];
+            getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+            format!("chat-{}", hex::encode(b))
+        };
+        let mut reached = Err(String::new());
+        for _ in 0..3 {
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            reached = self.deps.http("GET", &format!("{}/v1/info", self.node()?), &[], &[], &iso).and_then(|a| if a.status == 200 { Ok(()) } else { Err(format!("HTTP {}", a.status)) });
+            if reached.is_ok() {
+                break;
+            }
+        }
+        reached.map_err(|e| format!("the node can't be reached right now (nothing was paid): {e}"))?;
+        // Once more if the node asks for a larger prepayment than guessed (it says how much).
+        for attempt in 0..2 {
+            if need > self.cfg.max_per_request {
+                return Err(format!("this could cost {need} {}; the limit per request is {}", self.cfg.unit, self.cfg.max_per_request));
+            }
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            let paid = self.deps.wallet("spend", &[json!(grant), json!(need)]).inspect_err(|e| self.fail(format!("the wallet: {e}")))?;
+            let token = paid["token"].as_str().ok_or("the wallet gave no token")?.to_string();
+            let value = paid["amount"].as_u64().unwrap_or(need);
+            if cancelled() {
+                let _ = self.deps.wallet("reclaim", &[json!(token)]);
+                return Err("cancelled".into());
+            }
+            let headers = vec![("content-type".to_string(), "application/json".to_string()), ("x-cashu".to_string(), token.clone())];
+            let answer = match self.deps.http("POST", &format!("{}/v1/chat/completions", self.node()?), &headers, &bytes, &iso) {
+                Ok(a) if a.body.len() > MAX_ANSWER_BYTES => {
+                    self.recover(&token);
+                    return Err("the node's answer is too large".into());
+                }
+                Ok(a) => a,
+                Err(e) => {
+                    let back = self.recover(&token);
+                    self.note(|s| s.spent += back.map_or(0, |b| value.saturating_sub(b)));
+                    return Err(format!("the node: {e}"));
+                }
+            };
+            let v = answer.json();
+            let detail = if v["detail"].is_object() { &v["detail"] } else { &v };
+            // Not enough: the node refused before taking the coins. Take them back, pay what it asked.
+            if answer.status == 402 && answer.header("x-cashu").is_none() && attempt == 0 {
+                if let Some(msat) = detail["amount_required_msat"].as_u64().or(detail["error"]["details"]["required_msats"].as_u64()) {
+                    if self.recover(&token).is_some() {
+                        need = msat.div_ceil(1000) + 1;
+                        continue;
+                    }
+                }
+            }
+            // Settle the payment before anything else can fail. No change header: ask the node for
+            // it, else take the coins back; whatever comes back is what the request cost.
+            let back = match answer.header("x-cashu").filter(|c| !c.trim().is_empty()) {
+                Some(c) => self.collect(&token, c),
+                None => self.recover(&token),
+            };
+            let pending = back.is_none();
+            let cost = value.saturating_sub(back.unwrap_or(0));
+            if answer.status != 200 {
+                let msg = detail["error"]["message"].as_str().or(detail["error"].as_str()).or(detail["message"].as_str()).or(v["detail"].as_str()).map(|m| m.chars().take(300).collect::<String>()).unwrap_or_else(|| format!("HTTP {}", answer.status));
+                if !pending {
+                    self.note(|s| s.spent += cost);
+                }
+                return Err(format!("the node: {msg}"));
+            }
+            if !v["choices"].is_array() {
+                if !pending {
+                    self.note(|s| s.spent += cost);
+                }
+                return Err("the node's answer is not a chat completion".into());
+            }
+            let u = &v["usage"];
+            let fair = price.cost(u["prompt_tokens"].as_u64().unwrap_or(0), u["completion_tokens"].as_u64().unwrap_or(0));
+            // The counts are the node's own word; a node that inflates them isn't caught here.
+            let over = if pending { 0 } else { cost.saturating_sub(fair + TOLERANCE) };
+            self.note(|s| {
+                s.requests += 1;
+                if pending {
+                    s.owed.insert(token.clone(), (value, fair));
+                } else {
+                    s.spent += cost;
+                    s.last_error = None;
+                }
+                s.overcharged += over;
+            });
+            if let Ok(n) = self.grant_state() {
+                *self.grant_seen.lock().unwrap() = n;
+            }
+            let mut resp = v.clone();
+            if let Some(o) = resp.as_object_mut() {
+                // Ids the node made up for its own records: not the app's business.
+                o.remove("id");
+                o.remove("system_fingerprint");
+            }
+            return Ok(json!({ "response": resp, "cost": cost, "fair": fair, "overcharged": over, "changePending": pending }));
+        }
+        Err("the node wants more than it said".into())
+    }
+
+    /// Takes change into the wallet, keeping it on disk first: a failed settle is retried by
+    /// `refresh`, never lost. `Some(amount back)` once the wallet has it.
+    pub fn collect(&self, token: &str, change: &str) -> Option<u64> {
+        self.note(|s| {
+            s.unsettled.insert(token.to_string(), change.to_string());
+        });
+        match self.deps.wallet("settle", &[json!(token), json!(change)]) {
+            Ok(v) => {
+                let back = v["amount"].as_u64().unwrap_or(0);
+                self.landed(token, back);
+                Some(back)
+            }
+            Err(e) if e.contains("no such pending token") => {
+                self.landed(token, 0);
+                Some(0)
+            }
+            Err(e) if e.contains("not a Cashu token") || e.contains("another mint") || e.contains("already spent") || e.contains("not your token") => {
+                self.landed(token, 0);
+                self.fail(format!("the node's change is unusable: {e}"));
+                Some(0)
+            }
+            Err(e) => {
+                self.fail(format!("change not collected yet: {e}"));
+                None
+            }
+        }
+    }
+
+    fn landed(&self, token: &str, back: u64) {
+        self.note(|s| {
+            s.unsettled.remove(token);
+            if let Some((value, fair)) = s.owed.remove(token) {
+                let cost = value.saturating_sub(back);
+                s.spent += cost;
+                s.overcharged += cost.saturating_sub(fair + TOLERANCE);
+            }
+        });
+    }
+
+    /// After a lost answer, or none with the answer: the node keeps the change for the payment
+    /// (RIP-01 refund by the paying token); a node that never saw it gives the coins back to us.
+    /// `Some(amount back)` when done, `None` when still to retry.
+    pub fn recover(&self, token: &str) -> Option<u64> {
+        let got = self.node().and_then(|n| self.deps.http("POST", &format!("{n}/v1/balance/refund"), &[("x-cashu".into(), token.into())], &[], "recover"));
+        if let Ok(a) = &got {
+            if a.body.len() <= MAX_INFO_BYTES {
+                let v = a.json();
+                let kind = v["detail"]["error"]["type"].as_str().unwrap_or("");
+                match a.status {
+                    200 => {
+                        let c = a.header("x-cashu").map(str::to_string).or(v["token"].as_str().map(str::to_string)).unwrap_or_default();
+                        return self.collect(token, &c);
+                    }
+                    // Charged in full: nothing comes back.
+                    409 if kind == "token_already_spent" => return self.collect(token, ""),
+                    409 => {
+                        self.fail(format!("the node lost the change: {}", v["detail"]["error"]["message"].as_str().unwrap_or("refund failed")));
+                        return self.collect(token, "");
+                    }
+                    // Being settled at the node: ask again later.
+                    425 => return None,
+                    _ => {}
+                }
+            }
+        }
+        // The node doesn't know the payment (404), or couldn't be asked: take the coins back. If
+        // the node did take them, this fails and the refund is asked for again later.
+        match self.deps.wallet("reclaim", &[json!(token)]) {
+            Ok(v) => Some(v["amount"].as_u64().unwrap_or(0)),
+            Err(e) if e.contains("no such pending token") => Some(0),
+            Err(e) => {
+                self.fail(format!("coins not recovered yet: {e}"));
+                None
+            }
+        }
+    }
+
+    /// For AI Gateway's connector list.
+    pub fn describe(&self) -> Value {
+        let s = self.st.lock().unwrap().clone();
+        let grant = self.grant_seen.lock().unwrap().clone();
+        let offer = self.offer.lock().unwrap().clone().map(|(o, _)| o);
+        let ready = grant["state"] == "active" && offer.is_some();
+        let mut setup = vec![];
+        if grant["state"] != "active" {
+            setup.push(json!({ "label": "Allow it to pay", "help": if grant["state"] == "pending" { "Open Cashu Wallet → Apps and allow routstr_core to spend sats, up to the weekly limit." } else { "Install Cashu Wallet, then allow routstr_core there." } }));
+        }
+        let short = s.last_error.as_deref().is_some_and(|e| e.contains("top up") || e.contains("over the limit"));
+        if s.requests == 0 || short {
+            setup.push(json!({ "label": "Fund it", "value": self.cfg.mint, "help": format!("In Cashu Wallet → Top up, pick this mint, unit {}, bolt11, and pay the Lightning invoice. A short answer costs about a sat; 1000 sats last a long time.", self.cfg.unit) }));
+        }
+        if offer.is_none() {
+            setup.push(json!({ "label": "Reach the node", "value": self.cfg.node, "help": "Waiting for the Routstr node to answer over Tor (the first time can take a minute)." }));
+        }
+        json!({
+            "protocol": "ai-connector/1",
+            "name": format!("Routstr{}", offer.as_ref().filter(|o| !o.name.is_empty()).map(|o| format!(" ({})", o.name)).unwrap_or_default()),
+            "privacy": "standard",
+            "ready": ready,
+            "setup": setup,
+            "note": "Paid per answer with Cashu e-cash, over Tor: the Routstr node and the provider behind it read the prompt, but don't learn who sent it.",
+            "stats": { "requests": s.requests, "spent": s.spent, "overcharged": s.overcharged, "unit": self.cfg.unit, "left": grant["left"], "lastError": s.last_error, "node": self.cfg.node },
+        })
+    }
+
+    /// From what the last refresh learnt (no network: this answers on the dispatching thread).
+    pub fn models(&self) -> Result<Value, String> {
+        let o = self.offer.lock().unwrap().clone().map(|(o, _)| o).ok_or("the node hasn't answered yet")?;
+        let round = |x: f64| (x * 1e6 * 100.0).round() / 100.0;
+        Ok(Value::Array(
+            o.models
+                .iter()
+                .map(|(id, (name, p))| json!({ "id": id, "name": name, "privacy": "standard", "tools": false, "jsonSchema": false, "price": { "in": round(p.prompt), "out": round(p.completion), "per": 1_000_000, "request": p.request }, "unit": self.cfg.unit }))
+                .collect(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as M;
+
+    #[test]
+    fn node_urls() {
+        assert!(check_node("https://routstr.example.org").is_ok());
+        assert!(check_node("http://abc.onion").is_ok());
+        assert!(check_node("https://node.example.net:8443/").is_ok());
+        for bad in ["http://routstr.example.org", "http://127.0.0.1:8000", "https://127.0.0.1", "https://localhost", "http://169.254.169.254.nip.io", "https://redis:6398", "http://kubernetes.default.svc:443", "https://[::1]", "https://a@b.com", "ftp://x.onion", "https://svc.internal"] {
+            assert!(check_node(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn requests_leave_trimmed() {
+        let o = outgoing(&json!({ "model": "m", "messages": [{ "role": "user", "content": "hi", "name": "x" }], "user": "me", "metadata": {"a":1}, "stream": true, "seed": 3 }), 1024).unwrap();
+        assert_eq!(o["messages"][0], json!({ "role": "user", "content": "hi" }));
+        assert!(o.get("user").is_none() && o.get("metadata").is_none() && o.get("seed").is_none());
+        assert_eq!(o["stream"], false);
+        assert_eq!(o["max_tokens"], 1024);
+        assert_eq!(outgoing(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }], "max_tokens": 99999 }), 1024).unwrap()["max_tokens"], 8192);
+        assert_eq!(outgoing(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }], "stop": ["a", "b"] }), 1024).unwrap()["stop"], json!(["a", "b"]));
+        assert!(outgoing(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }], "tools": [{}] }), 1024).is_err());
+        assert!(outgoing(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }], "temperature": 3 }), 1024).is_err());
+        assert!(outgoing(&json!({ "model": "m", "messages": [{ "role": "tool", "content": "x" }] }), 1024).is_err());
+    }
+
+    #[test]
+    fn prices() {
+        let p = Price { prompt: 0.0001, completion: 0.0007, request: 0.001 };
+        assert_eq!(p.cost(0, 0), 1);
+        assert_eq!(p.cost(1000, 1000), 1);
+        assert_eq!(p.cost(10_000, 10_000), 9);
+        let b = json!({ "messages": [{ "content": "x".repeat(300) }], "max_tokens": 1024 });
+        assert!(prepay(p, &b) >= p.cost(100, 1024));
+    }
+
+    const MODELS: &str = r#"{"data":[
+        {"id":"m","name":"Model M","architecture":{"input_modalities":["text"],"output_modalities":["text"]},"sats_pricing":{"prompt":0.001,"completion":0.002,"request":0.001}},
+        {"id":"text-embedding-x","sats_pricing":{"prompt":0.001,"completion":0}},
+        {"id":"e2ee-y","sats_pricing":{"prompt":0.001,"completion":0.001}},
+        {"id":"img","architecture":{"output_modalities":["image"]},"sats_pricing":{"prompt":0.001,"completion":0.001}},
+        {"id":"off","enabled":false,"sats_pricing":{"prompt":0.001,"completion":0.001}}]}"#;
+
+    /// A node and a wallet in memory, to walk the flow and its failure paths.
+    struct Fake {
+        log: M<Vec<String>>,
+        change: Option<String>,
+        status: u16,
+        lose_answer: bool,
+        usage: (u64, u64),
+        /// What /v1/balance/refund answers: (status, change token).
+        refund: (u16, Option<String>),
+        settle_fails: M<bool>,
+        /// Answer 402 asking for this many msat to the first payment.
+        want_msat: Option<u64>,
+        mints: &'static str,
+    }
+
+    fn fake() -> Fake {
+        Fake { log: M::new(vec![]), change: Some("CHANGE".into()), status: 200, lose_answer: false, usage: (10, 20), refund: (404, None), settle_fails: M::new(false), want_msat: None, mints: r#"["https://mint.minibits.cash/Bitcoin"]"# }
+    }
+
+    impl Deps for Fake {
+        fn http(&self, method: &str, url: &str, headers: &[(String, String)], _body: &[u8], _iso: &str) -> Result<Answer, String> {
+            let paid = headers.iter().find(|(k, _)| k == "x-cashu").map(|(_, v)| v.clone()).unwrap_or_default();
+            self.log.lock().unwrap().push(format!("{method} {url} {paid}"));
+            if url.ends_with("/v1/info") {
+                return Ok(Answer { status: 200, headers: vec![], body: format!(r#"{{"name":"Test node","mints":{}}}"#, self.mints).into_bytes() });
+            }
+            if url.ends_with("/v1/models") {
+                return Ok(Answer { status: 200, headers: vec![], body: MODELS.as_bytes().to_vec() });
+            }
+            if url.ends_with("/v1/balance/refund") {
+                let (st, c) = &self.refund;
+                let body = match st {
+                    200 => json!({ "token": c, "sats": "3" }),
+                    409 => json!({ "detail": { "error": { "type": "token_already_spent", "message": "charged in full" } } }),
+                    _ => json!({ "detail": "Refund not found" }),
+                };
+                return Ok(Answer { status: *st, headers: vec![], body: body.to_string().into_bytes() });
+            }
+            assert!(paid.starts_with("TOKEN"), "{paid}");
+            if let Some(msat) = self.want_msat.filter(|_| paid == "TOKEN1") {
+                return Ok(Answer { status: 402, headers: vec![], body: json!({ "detail": { "amount_required_msat": msat, "type": "minimum_balance_required" } }).to_string().into_bytes() });
+            }
+            if self.lose_answer {
+                return Err("connection lost".into());
+            }
+            let mut h = vec![];
+            if let Some(c) = &self.change {
+                h.push(("x-cashu".to_string(), c.clone()));
+            }
+            let body = if self.status == 200 { json!({ "id": "gen-1", "choices": [{ "message": { "role": "assistant", "content": "Paris" } }], "usage": { "prompt_tokens": self.usage.0, "completion_tokens": self.usage.1 } }) } else { json!({ "detail": { "error": { "message": "upstream down" } } }) };
+            Ok(Answer { status: self.status, headers: h, body: body.to_string().into_bytes() })
+        }
+        fn wallet(&self, method: &str, args: &[Value]) -> Result<Value, String> {
+            let mut log = self.log.lock().unwrap();
+            log.push(format!("wallet {method} {}", args.get(1).map(|a| a.to_string()).unwrap_or_default()));
+            let n = log.iter().filter(|l| l.starts_with("wallet spend")).count();
+            match method {
+                "spend" => Ok(json!({ "token": format!("TOKEN{n}"), "amount": args[1].as_u64().unwrap() + 1 })),
+                "settle" if *self.settle_fails.lock().unwrap() => Err("the mint is unreachable".into()),
+                "settle" if args[1] == "" => Ok(json!({ "amount": 0 })),
+                "settle" => Ok(json!({ "amount": 3 })),
+                "reclaim" => Ok(json!({ "amount": 5 })),
+                _ => Err(format!("unexpected {method}")),
+            }
+        }
+    }
+
+    fn engine(f: Fake) -> (Engine<Fake>, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let e = Engine::open(f, Config { node: "http://n.onion".into(), ..Config::default() }, d.path().join("s.json")).unwrap();
+        e.st.lock().unwrap().grant = Some("G".into());
+        (e, d)
+    }
+
+    fn req() -> Value {
+        json!({ "model": "m", "messages": [{ "role": "user", "content": "capital of France?" }], "max_tokens": 100 })
+    }
+
+    fn log(e: &Engine<Fake>) -> Vec<String> {
+        e.deps.log.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn the_offer_keeps_chat_models_only() {
+        let (e, _d) = engine(fake());
+        let o = e.offer().unwrap();
+        assert_eq!(o.models.keys().collect::<Vec<_>>(), vec!["m"]);
+        assert_eq!(o.name, "Test node");
+        let ms = e.models().unwrap();
+        assert_eq!(ms[0]["price"]["in"], 1000.0);
+        assert_eq!(ms[0]["privacy"], "standard");
+    }
+
+    #[test]
+    fn a_node_that_refuses_our_mint_is_not_used() {
+        let (e, _d) = engine(Fake { mints: r#"["https://other.mint"]"#, ..fake() });
+        assert!(e.offer().unwrap_err().contains("doesn't take coins"));
+        assert!(e.chat(&req()).is_err());
+        assert!(!log(&e).iter().any(|l| l.starts_with("wallet spend")));
+    }
+
+    #[test]
+    fn a_paid_answer_with_change() {
+        let (e, _d) = engine(fake());
+        let r = e.chat(&req()).unwrap();
+        assert_eq!(r["response"]["choices"][0]["message"]["content"], "Paris");
+        assert!(r["response"].get("id").is_none());
+        let need = prepay(Price { prompt: 0.001, completion: 0.002, request: 0.001 }, &outgoing(&req(), 1024).unwrap());
+        assert_eq!(r["cost"], need + 1 - 3);
+        assert_eq!(r["fair"], 1);
+        assert!(log(&e).iter().any(|l| l.starts_with("wallet settle")));
+        assert_eq!(e.st.lock().unwrap().requests, 1);
+    }
+
+    #[test]
+    fn a_larger_prepayment_is_paid_once_asked() {
+        let (e, _d) = engine(Fake { want_msat: Some(7_500), ..fake() });
+        let r = e.chat(&req()).unwrap();
+        let l = log(&e);
+        assert!(l.iter().any(|x| x.starts_with("wallet reclaim")), "{l:?}");
+        assert!(l.contains(&"wallet spend 9".to_string()), "{l:?}");
+        assert_eq!(r["response"]["choices"][0]["message"]["content"], "Paris");
+    }
+
+    #[test]
+    fn a_lost_answer_asks_for_the_refund() {
+        let (e, _d) = engine(Fake { lose_answer: true, refund: (200, Some("LATE".into())), ..fake() });
+        assert!(e.chat(&req()).is_err());
+        let l = log(&e);
+        assert!(l.iter().any(|x| x.contains("/v1/balance/refund TOKEN1")), "{l:?}");
+        assert!(l.iter().any(|x| x.starts_with("wallet settle")), "{l:?}");
+        assert!(!l.iter().any(|x| x.starts_with("wallet reclaim")), "{l:?}");
+    }
+
+    #[test]
+    fn an_unseen_payment_takes_the_coins_back() {
+        let (e, _d) = engine(Fake { lose_answer: true, ..fake() });
+        assert!(e.chat(&req()).is_err());
+        assert!(log(&e).iter().any(|x| x.starts_with("wallet reclaim")));
+    }
+
+    #[test]
+    fn charged_in_full_settles_with_nothing_back() {
+        let (e, _d) = engine(Fake { change: None, refund: (409, None), ..fake() });
+        let r = e.chat(&req()).unwrap();
+        assert_eq!(r["changePending"], false);
+        assert!(log(&e).iter().any(|x| x == "wallet settle \"\""));
+        assert!(r["overcharged"].as_u64().unwrap() > 0 || r["cost"].as_u64().unwrap() <= 2);
+    }
+
+    #[test]
+    fn a_refusal_still_collects_the_change() {
+        let (e, _d) = engine(Fake { status: 502, ..fake() });
+        let err = e.chat(&req()).unwrap_err();
+        assert!(err.contains("upstream down"), "{err}");
+        assert!(log(&e).iter().any(|x| x.starts_with("wallet settle")));
+    }
+
+    #[test]
+    fn too_expensive_is_refused_before_paying() {
+        let (mut e, _d) = engine(fake());
+        e.cfg.max_per_request = 1;
+        assert!(e.chat(&req()).unwrap_err().contains("could cost"));
+        assert!(!log(&e).iter().any(|x| x.starts_with("wallet spend")));
+    }
+
+    #[test]
+    fn change_survives_a_failed_settle() {
+        let (e, d) = engine(fake());
+        *e.deps.settle_fails.lock().unwrap() = true;
+        let r = e.chat(&req()).unwrap();
+        assert_eq!(r["changePending"], true);
+        let disk: State = serde_json::from_slice(&std::fs::read(d.path().join("s.json")).unwrap()).unwrap();
+        assert_eq!(disk.unsettled.get("TOKEN1").map(String::as_str), Some("CHANGE"));
+        *e.deps.settle_fails.lock().unwrap() = false;
+        assert_eq!(e.collect("TOKEN1", "CHANGE"), Some(3));
+        let st = e.st.lock().unwrap();
+        assert!(st.unsettled.is_empty() && st.owed.is_empty());
+    }
+
+    #[test]
+    fn an_unreachable_node_costs_nothing() {
+        struct Down(M<Vec<String>>);
+        impl Deps for Down {
+            fn http(&self, _m: &str, url: &str, _h: &[(String, String)], _b: &[u8], iso: &str) -> Result<Answer, String> {
+                if iso.starts_with("chat-") {
+                    self.0.lock().unwrap().push(url.to_string());
+                    return Err("Failed to obtain hidden service circuit".into());
+                }
+                let body = if url.ends_with("/v1/info") { r#"{"mints":["https://mint.minibits.cash/Bitcoin"]}"#.to_string() } else { MODELS.to_string() };
+                Ok(Answer { status: 200, headers: vec![], body: body.into_bytes() })
+            }
+            fn wallet(&self, method: &str, _a: &[Value]) -> Result<Value, String> {
+                Err(format!("no wallet call expected: {method}"))
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let e = Engine::open(Down(M::new(vec![])), Config::default(), d.path().join("s.json")).unwrap();
+        e.st.lock().unwrap().grant = Some("G".into());
+        let err = e.chat(&req()).unwrap_err();
+        assert!(err.contains("nothing was paid"), "{err}");
+        assert_eq!(e.deps.0.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn cancel_before_paying_costs_nothing() {
+        let (e, _d) = engine(fake());
+        assert_eq!(e.chat_cancellable(&req(), &|| true).unwrap_err(), "cancelled");
+        assert!(!log(&e).iter().any(|l| l.starts_with("wallet")));
+    }
+
+    #[test]
+    fn a_grant_for_another_mint_is_replaced() {
+        struct W(M<Vec<String>>);
+        impl Deps for W {
+            fn http(&self, _m: &str, url: &str, _h: &[(String, String)], _b: &[u8], _i: &str) -> Result<Answer, String> {
+                let body = if url.ends_with("/v1/info") { r#"{"mints":["https://mint.minibits.cash/Bitcoin"]}"#.to_string() } else { MODELS.to_string() };
+                Ok(Answer { status: 200, headers: vec![], body: body.into_bytes() })
+            }
+            fn wallet(&self, method: &str, args: &[Value]) -> Result<Value, String> {
+                self.0.lock().unwrap().push(format!("{method} {}", args.first().map(|a| a.to_string()).unwrap_or_default()));
+                match method {
+                    "status" => Ok(json!({ "grants": [{ "id": "OLD", "mint": "http://other.onion:3338", "unit": "credit", "state": "active" }], "pending": [] })),
+                    "request_grant" => Ok(json!({ "grant": { "id": "NEW", "state": "pending" } })),
+                    _ => Err(format!("unexpected {method}")),
+                }
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let e = Engine::open(W(M::new(vec![])), Config::default(), d.path().join("s.json")).unwrap();
+        e.st.lock().unwrap().grant = Some("OLD".into());
+        assert!(!e.refresh());
+        assert_eq!(e.st.lock().unwrap().grant.as_deref(), Some("NEW"));
+        assert!(e.deps.0.lock().unwrap().iter().any(|l| l.starts_with("request_grant \"https://mint.minibits.cash/Bitcoin\"")));
+    }
+
+    #[test]
+    fn describe_asks_for_setup() {
+        let (e, _d) = engine(fake());
+        let d = e.describe();
+        assert_eq!(d["ready"], false);
+        assert_eq!(d["privacy"], "standard");
+        let labels: Vec<_> = d["setup"].as_array().unwrap().iter().map(|s| s["label"].as_str().unwrap().to_string()).collect();
+        assert!(labels.contains(&"Allow it to pay".to_string()) && labels.contains(&"Fund it".to_string()), "{labels:?}");
+    }
+}
