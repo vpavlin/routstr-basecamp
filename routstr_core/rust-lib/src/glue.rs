@@ -73,6 +73,7 @@ pub struct RoutstrCoreImpl {
     callers: std::sync::Mutex<Callers>,
     jobs: Arc<std::sync::Mutex<HashMap<String, Job>>>,
     kick: OnceLock<std::sync::mpsc::Sender<()>>,
+    kicked: std::sync::atomic::AtomicU64,
 }
 
 fn err(e: &str) -> String {
@@ -155,7 +156,22 @@ impl RoutstrCoreModule for RoutstrCoreImpl {
             return err("not authorized");
         }
         match self.engine() {
-            Ok(e) => ok(e.describe()),
+            Ok(e) => {
+                let d = e.describe();
+                // Not ready yet (waiting for the user in Cashu Wallet, say): look again now rather than at the
+                // next timer, so the gateway's card follows within seconds. At most every 5 s.
+                if d["ready"] != true {
+                    let now = now_ms();
+                    let last = self.kicked.load(std::sync::atomic::Ordering::Relaxed);
+                    if now.saturating_sub(last) > 5_000 {
+                        self.kicked.store(now, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(k) = self.kick.get() {
+                            let _ = k.send(());
+                        }
+                    }
+                }
+                ok(d)
+            }
             Err(e) => err(&e),
         }
     }
