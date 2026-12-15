@@ -1,12 +1,12 @@
 {
   "name": "routstr_core",
   "display_name": "Routstr",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "type": "core",
   "interface": "cdylib",
   "concurrency": "single",
   "category": "ai",
-  "description": "An AI Gateway connector (ai-connector/1) for Routstr, the open market of AI nodes paid with Cashu e-cash: each answer is paid per request in sats from Cashu Wallet (within a weekly limit you approve), over Tor, with the change sent back. The node and its provider read the prompt, but learn neither who sent it nor an account.",
+  "description": "An AI Gateway connector (ai-connector/1) for Routstr, the open market of AI nodes paid with Cashu e-cash: any node that has the model and takes your mint answers, and another is tried when one fails. Each answer is paid per request in sats from Cashu Wallet (within a weekly limit you approve), over Tor, with the change sent back. The node and its provider read the prompt, but learn neither who sent it nor an account.",
   "author": "vpavlin",
   "main": "routstr_core_plugin",
   "dependencies": [

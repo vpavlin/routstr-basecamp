@@ -3,6 +3,10 @@
 //! header, over Tor. The node sends the change back in the same header; a lost change is asked
 //! for again at `/v1/balance/refund`.
 //!
+//! Any node will do as long as it has the model and takes the mint the wallet pays from: it knows
+//! several (a built-in list, or `nodes` in config.json), and a request goes to another one when a
+//! node can't be reached or its provider fails, as long as nothing was spent on the failed try.
+//!
 //! What this protects: the node learns neither who asks (Tor) nor an account (each request pays
 //! with fresh coins). What it does not: the node, and the provider behind it, read the prompt.
 //!
@@ -19,18 +23,46 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// The defaults: a Routstr node reachable as an onion service, and a sat mint it accepts. Each can
-/// be changed in config.json.
+/// One Routstr node: its addresses (an onion service and/or https), as it lists them on Nostr.
+/// They all reach the same node, so a payment made at one is refunded at any.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NodeCfg {
+    pub name: String,
+    pub urls: Vec<String>,
+}
+
+fn node(name: &str, urls: &[&str]) -> NodeCfg {
+    NodeCfg { name: name.into(), urls: urls.iter().map(|u| u.to_string()).collect() }
+}
+
+/// Public nodes that announced themselves on Nostr (kind 38421) and answered in December 2026.
+/// Any of them may go away; the others are tried then.
+pub fn builtin_nodes() -> Vec<NodeCfg> {
+    vec![
+        node("Cypherpunk", &["http://fm633miel2afheanqq4uxyilpw2gbwend5uyehhko7i63rvpywllryad.onion", "https://routstr.cypherpunk.today"]),
+        node("Happy Ending", &["http://tvidf3iwlskciv6bnulfezss2wfdhdr4zjx2ehwjgvkvfhaviqdcrlad.onion", "https://node.happyending.mom"]),
+        node("Non-KYC AI", &["http://rl2c5ppy44jdvzz3j4gvcdstpmtpsqrvmigdangh6mcbu3mkrzxu6sad.onion", "https://api.nonkycai.com"]),
+        node("Privacy Maxi", &["http://52hndvslde4kvtcku5txyqan73vp7jvrxmanhctoxn5oygwzc7byauyd.onion", "https://ai.redsh1ft.com"]),
+        node("thefux", &["http://zdnt2juw6htljsu25ftnbvdicgvr4s3ts4ldlx2myjcuyz4woaf4l7id.onion", "https://routstr.otrta.me"]),
+        node("An OpenRouter Node", &["http://eq3asax6dkuflrf6ea7ynd3jmeccdqwz2ay7xxyzwx6t4vndxbezikid.onion", "https://llm.satsandsports.cash"]),
+        node("OpenAI Models for Sat", &["http://igl4kvlcbkbjfwxwg6sb534kozdyzz3h7lh3lkr6a25kjjbguvqmltad.onion", "https://api.nostrmodels.top"]),
+        node("Purple Prometheus", &["http://ywzvjaeagoeww6z6nln7e3xa2zipigkccm5o5c47v7apszk2f6cjvryd.onion", "https://routstr1.purpleprometheus.com"]),
+    ]
+}
+
+/// The defaults; each can be changed in config.json.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
-    /// The node (https, or plain http at an onion address).
+    /// The nodes to use. Empty: the built-in list.
+    pub nodes: Vec<NodeCfg>,
+    /// One more node, used first (the setting from before there were several): its address, and
+    /// `alternates`, other addresses of the same node.
     pub node: String,
-    /// Other addresses of the same node, tried when `node` can't be reached (a circuit to an onion
-    /// service sometimes fails to build). Always over Tor; the same node, so payments and refunds hold.
     pub alternates: Vec<String>,
-    /// The mint the wallet pays from; the node must list it in /v1/info. Empty (the default):
-    /// any mint the node takes, and the user picks one when allowing it in Cashu Wallet.
+    /// The mint the wallet pays from; only nodes that take it are used. Empty (the default): any
+    /// mint a node takes, and the user picks one when allowing it in Cashu Wallet.
     pub mint: String,
     pub unit: String,
     /// The most one request may cost, in `unit`.
@@ -43,15 +75,31 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config {
-            node: "http://fm633miel2afheanqq4uxyilpw2gbwend5uyehhko7i63rvpywllryad.onion".into(),
-            alternates: vec!["https://routstr.cypherpunk.today".into()],
-            mint: String::new(),
-            unit: "sat".into(),
-            max_per_request: 200,
-            weekly_limit: 1000,
-            default_max_tokens: 1024,
+        Config { nodes: vec![], node: String::new(), alternates: vec![], mint: String::new(), unit: "sat".into(), max_per_request: 200, weekly_limit: 1000, default_max_tokens: 1024 }
+    }
+}
+
+impl Config {
+    /// The nodes to use, each with its usable addresses (a node with none is left out).
+    pub fn node_list(&self) -> Vec<NodeCfg> {
+        let mut want = vec![];
+        if !self.node.trim().is_empty() {
+            want.push(NodeCfg { name: String::new(), urls: std::iter::once(self.node.clone()).chain(self.alternates.iter().cloned()).collect() });
         }
+        want.extend(if self.nodes.is_empty() { builtin_nodes() } else { self.nodes.clone() });
+        let mut out: Vec<NodeCfg> = vec![];
+        for n in want {
+            let mut urls: Vec<String> = vec![];
+            for u in n.urls.iter().filter_map(|u| check_node(u).ok()) {
+                if !urls.contains(&u) && !out.iter().any(|o| o.urls.contains(&u)) {
+                    urls.push(u);
+                }
+            }
+            if !urls.is_empty() && out.len() < MAX_NODES {
+                out.push(NodeCfg { name: n.name.chars().take(64).collect(), urls: urls.into_iter().take(4).collect() });
+            }
+        }
+        out
     }
 }
 
@@ -65,6 +113,14 @@ pub const MAX_ANSWER_BYTES: usize = 16 << 20;
 pub const TOLERANCE: u64 = 1;
 /// A payment left open this long is given up (the node keeps refunds for a while, not forever).
 pub const GIVE_UP_MS: u64 = 86_400_000;
+pub const MAX_NODES: usize = 32;
+/// How many nodes one answer may try.
+pub const TRIES_PER_ANSWER: usize = 3;
+/// A node's offer is fetched again after this long; one that didn't answer, after FAILED_MS.
+const OFFER_MS: u64 = 1_800_000;
+const FAILED_MS: u64 = 300_000;
+/// The wallet shows at most this many mints to pick from.
+const MAX_MINTS: usize = 16;
 
 /// A node URL this connector may use: https to a public name, or plain http to an onion service.
 /// Nodes announce themselves on Nostr, where anyone can list `http://127.0.0.1` or a cloud
@@ -218,9 +274,11 @@ pub struct State {
     pub unsettled: BTreeMap<String, String>,
     /// For change still on its way after an answer: token paid -> (what was paid, the fair cost).
     pub owed: BTreeMap<String, (u64, u64)>,
+    /// Token paid -> the node it went to (its first address), where its refund is asked for.
+    pub paid_to: BTreeMap<String, String>,
 }
 
-/// What the node offers, as last fetched.
+/// What a node offers, as last fetched.
 #[derive(Debug, Clone, Default)]
 pub struct Offer {
     pub name: String,
@@ -231,19 +289,33 @@ pub struct Offer {
     pub models: BTreeMap<String, (String, Price)>,
 }
 
+/// What is known of one node: its offer (and when), and when it last failed, and why.
+#[derive(Debug, Clone, Default)]
+struct Seen {
+    offer: Option<(Offer, u64)>,
+    failed: Option<(u64, String)>,
+}
+
+/// Why a try at one node ended without an answer.
+enum Miss {
+    /// Nothing was spent there: another node may be tried.
+    Next(String),
+    /// Paid, or the user stopped it: the answer ends here.
+    Stop(String),
+}
+
 pub struct Engine<D: Deps> {
     pub deps: D,
     pub cfg: Config,
+    nodes: Vec<NodeCfg>,
     file: std::path::PathBuf,
     pub st: Mutex<State>,
-    offer: Mutex<Option<(Offer, u64)>>,
+    seen: Mutex<Vec<Seen>>,
     /// The grant as the wallet last showed it (read on a worker; describe() must not wait).
     pub grant_seen: Mutex<Value>,
-    /// The address that last answered (tried first).
-    active: Mutex<String>,
+    /// Per node, the address that last answered (tried first).
+    active: Mutex<Vec<String>>,
 }
-
-const OFFER_MS: u64 = 600_000;
 
 fn norm_mint(u: &str) -> String {
     u.trim().trim_end_matches('/').to_ascii_lowercase()
@@ -264,8 +336,10 @@ impl<D: Deps> Engine<D> {
             Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))?,
             Err(_) => State::default(),
         };
-        let active = Mutex::new(cfg.node.clone());
-        let e = Engine { deps, cfg, file, st: Mutex::new(st), offer: Mutex::new(None), grant_seen: Mutex::new(Value::Null), active };
+        let nodes = cfg.node_list();
+        let active = Mutex::new(nodes.iter().map(|n| n.urls[0].clone()).collect());
+        let seen = Mutex::new(vec![Seen::default(); nodes.len()]);
+        let e = Engine { deps, cfg, nodes, file, st: Mutex::new(st), seen, grant_seen: Mutex::new(Value::Null), active };
         e.save()?;
         Ok(e)
     }
@@ -298,39 +372,38 @@ impl<D: Deps> Engine<D> {
         let _ = self.save();
     }
 
-    fn node(&self) -> Result<String, String> {
-        check_node(&self.active.lock().unwrap())
+    /// How a node is called in messages: its own name for itself, else ours, else its address.
+    fn label(&self, i: usize) -> String {
+        let own = self.seen.lock().unwrap()[i].offer.as_ref().map(|(o, _)| o.name.clone()).unwrap_or_default();
+        [own, self.nodes[i].name.clone()].into_iter().find(|n| !n.is_empty()).unwrap_or_else(|| self.nodes[i].urls[0].clone())
     }
 
-    /// The node's addresses to try, the one that last answered first.
-    fn nodes(&self) -> Vec<String> {
-        let mut out: Vec<String> = vec![];
-        let active = self.active.lock().unwrap().clone();
-        for u in std::iter::once(&active).chain(std::iter::once(&self.cfg.node)).chain(self.cfg.alternates.iter()) {
-            if let Ok(u) = check_node(u) {
-                if !out.contains(&u) {
-                    out.push(u);
-                }
-            }
-        }
-        out
+    /// A node's addresses to try, the one that last answered first.
+    fn addrs(&self, i: usize) -> Vec<String> {
+        let a = self.active.lock().unwrap()[i].clone();
+        std::iter::once(a.clone()).chain(self.nodes[i].urls.iter().filter(|u| **u != a).cloned()).collect()
     }
 
-    fn answered_at(&self, url: &str) {
+    fn answered_at(&self, i: usize, url: &str) {
         let mut a = self.active.lock().unwrap();
-        if *a != url {
-            eprintln!("[routstr] the node answers at {url} now");
-            *a = url.to_string();
+        if a[i] != url {
+            eprintln!("[routstr] {} answers at {url} now", self.nodes[i].urls[0]);
+            a[i] = url.to_string();
         }
     }
 
-    /// GET from the first address that answers at all.
-    fn get(&self, path: &str, limit: usize) -> Result<Value, String> {
-        let mut last = Err("the node has no usable address".to_string());
-        for n in self.nodes() {
+    fn missed(&self, i: usize, why: &str) {
+        eprintln!("[routstr] {}: {why}", self.nodes[i].urls[0]);
+        self.seen.lock().unwrap()[i].failed = Some((now_ms(), why.to_string()));
+    }
+
+    /// GET from the first of the node's addresses that answers at all.
+    fn get(&self, i: usize, path: &str, limit: usize) -> Result<Value, String> {
+        let mut last = Err("no usable address".to_string());
+        for n in self.addrs(i) {
             last = self.deps.http("GET", &format!("{n}{path}"), &[], &[], "node");
             if last.is_ok() {
-                self.answered_at(&n);
+                self.answered_at(i, &n);
                 break;
             }
         }
@@ -344,17 +417,12 @@ impl<D: Deps> Engine<D> {
         serde_json::from_slice(&a.body).map_err(|e| format!("{path}: {e}"))
     }
 
-    /// The node's name, mints and chat models (cached ten minutes).
-    pub fn offer(&self) -> Result<Offer, String> {
-        if let Some((o, at)) = self.offer.lock().unwrap().clone() {
-            if now_ms() - at < OFFER_MS {
-                return Ok(o);
-            }
-        }
-        let info = self.get("/v1/info", MAX_INFO_BYTES)?;
-        let list = self.get("/v1/models", MAX_MODELS_BYTES)?;
+    /// One node's name, mints and chat models.
+    fn fetch_offer(&self, i: usize) -> Result<Offer, String> {
+        let info = self.get(i, "/v1/info", MAX_INFO_BYTES)?;
+        let list = self.get(i, "/v1/models", MAX_MODELS_BYTES)?;
         let mut o = Offer {
-            name: info["name"].as_str().unwrap_or("").chars().take(64).collect(),
+            name: info["name"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(64).collect(),
             mints: vec![],
             mint_urls: info["mints"].as_array().map(|a| a.iter().filter_map(|m| m.as_str()).filter(|m| m.starts_with("https://") && m.len() <= 256).take(16).map(str::to_string).collect()).unwrap_or_default(),
             models: BTreeMap::new(),
@@ -367,19 +435,85 @@ impl<D: Deps> Engine<D> {
         }
         o.mints = o.mint_urls.iter().map(|m| norm_mint(m)).collect();
         if o.mints.is_empty() {
-            return Err("the node names no mint it takes".into());
+            return Err("it names no mint it takes".into());
         }
-        if !self.cfg.mint.is_empty() && !o.mints.contains(&norm_mint(&self.cfg.mint)) {
-            return Err(format!("the node doesn't take coins from {} (it takes {})", self.cfg.mint, o.mints.join(", ")));
+        if o.models.is_empty() {
+            return Err("it lists no chat model".into());
         }
-        *self.offer.lock().unwrap() = Some((o.clone(), now_ms()));
         Ok(o)
     }
 
+    /// Fetches the offers that are due (all at once, each over its own circuit), keeping the last
+    /// one of a node that doesn't answer now. `due_only_if_none`: fetch only when nothing is known
+    /// (a chat doesn't wait for a refresh it can do without).
+    fn fetch_due(&self, due_only_if_none: bool) {
+        let now = now_ms();
+        let due: Vec<usize> = {
+            let seen = self.seen.lock().unwrap();
+            if due_only_if_none && seen.iter().any(|s| s.offer.is_some()) {
+                return;
+            }
+            (0..self.nodes.len())
+                .filter(|&i| {
+                    let s = &seen[i];
+                    let stale = s.offer.as_ref().is_none_or(|(_, at)| now.saturating_sub(*at) >= OFFER_MS);
+                    let resting = s.failed.as_ref().is_some_and(|(at, _)| now.saturating_sub(*at) < FAILED_MS);
+                    stale && !resting
+                })
+                .collect()
+        };
+        let got: Vec<(usize, Result<Offer, String>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = due.iter().map(|&i| (i, sc.spawn(move || self.fetch_offer(i)))).collect();
+            hs.into_iter().map(|(i, h)| (i, h.join().unwrap_or_else(|_| Err("internal error".into())))).collect()
+        });
+        for (i, r) in got {
+            match r {
+                Ok(o) => {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen[i].offer = Some((o, now_ms()));
+                    seen[i].failed = None;
+                }
+                Err(e) => self.missed(i, &e),
+            }
+        }
+    }
+
+    /// The nodes known to answer, with their offers, that take `mint` (normalized; empty: any) and
+    /// the mint config.json names, if any.
+    fn offers(&self, mint: &str) -> Vec<(usize, Offer)> {
+        let want = norm_mint(&self.cfg.mint);
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.offer.as_ref().map(|(o, _)| (i, o.clone())))
+            .filter(|(_, o)| (want.is_empty() || o.mints.contains(&want)) && (mint.is_empty() || o.mints.contains(&mint.to_string())))
+            .collect()
+    }
+
+    /// Every mint some node takes, those most nodes take first, as a node wrote it.
+    fn mint_choices(offers: &[(usize, Offer)]) -> Vec<String> {
+        let mut count: BTreeMap<String, (usize, String)> = BTreeMap::new();
+        for (_, o) in offers {
+            for u in &o.mint_urls {
+                count.entry(norm_mint(u)).or_insert((0, u.clone())).0 += 1;
+            }
+        }
+        let mut v: Vec<(usize, String)> = count.into_values().collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        v.into_iter().map(|(_, u)| u).take(MAX_MINTS).collect()
+    }
+
+    /// The grant's mint, normalized (empty while unknown).
+    fn grant_mint(&self) -> String {
+        self.grant_seen.lock().unwrap()["mint"].as_str().map(norm_mint).unwrap_or_default()
+    }
+
     /// Asks the wallet for the grant that pays for answers (the user approves it there).
-    /// With no mint configured, it offers every mint the node takes and the user picks one.
-    pub fn ensure_grant(&self, offer: &Offer) -> Result<Value, String> {
-        let mints = if self.cfg.mint.is_empty() { serde_json::to_string(&offer.mint_urls).map_err(|e| e.to_string())? } else { self.cfg.mint.clone() };
+    /// With no mint configured, it offers every mint the nodes take and the user picks one.
+    pub fn ensure_grant(&self, mints: &[String]) -> Result<Value, String> {
+        let mints = if self.cfg.mint.is_empty() { serde_json::to_string(mints).map_err(|e| e.to_string())? } else { self.cfg.mint.clone() };
         let r = self.deps.wallet(
             "request_grant",
             &[json!(mints), json!(self.cfg.unit), json!(self.cfg.weekly_limit), json!("week"), json!("Pays Routstr AI nodes per answer, in sats")],
@@ -395,23 +529,25 @@ impl<D: Deps> Engine<D> {
         Ok(st["grants"].as_array().and_then(|gs| gs.iter().find(|g| Some(g["id"].as_str().unwrap_or("")) == id.as_deref()).cloned()).unwrap_or(Value::Null))
     }
 
-    /// Keeps things ready, on a worker: asks for the grant, sees whether the user approved it,
-    /// settles change left over, and learns the node's models. Returns whether all is ready.
+    /// Keeps things ready, on a worker: learns the nodes' models, asks for the grant, sees
+    /// whether the user approved it, settles change left over. Returns whether all is ready.
     pub fn refresh(&self) -> bool {
-        let offer = match self.offer() {
-            Ok(o) => o,
-            Err(e) => {
-                self.fail(format!("the node: {e}"));
-                return false;
-            }
-        };
+        self.fetch_due(false);
+        let all = self.offers("");
+        if all.is_empty() {
+            let why: Vec<String> = (0..self.nodes.len()).filter_map(|i| self.seen.lock().unwrap()[i].failed.clone().map(|(_, e)| format!("{}: {e}", self.label(i)))).take(3).collect();
+            let any = self.seen.lock().unwrap().iter().any(|s| s.offer.is_some());
+            self.fail(if any { format!("none of the Routstr nodes takes coins from {}", self.cfg.mint) } else { format!("no Routstr node answered yet ({})", why.join("; ")) });
+            return false;
+        }
+        let mints = Self::mint_choices(&all);
         let mut g = if self.st.lock().unwrap().grant.is_some() { self.grant_state().unwrap_or(Value::Null) } else { Value::Null };
-        // A grant this node can't be paid from (another mint or unit, config.json changed), or one
+        // A grant no node can be paid from (another mint or unit, config.json changed), or one
         // the user ended: ask again.
         if !g.is_null() {
             let m = g["mint"].as_str().map(norm_mint).unwrap_or_default();
             let usable = g["unit"].as_str() == Some(self.cfg.unit.as_str())
-                && (if self.cfg.mint.is_empty() { offer.mints.contains(&m) } else { m == norm_mint(&self.cfg.mint) })
+                && all.iter().any(|(_, o)| o.mints.contains(&m))
                 // A revoked grant is asked for again (that's how the user moves it to another mint);
                 // a denial stays the user's word.
                 && g["state"] != "revoked";
@@ -420,7 +556,7 @@ impl<D: Deps> Engine<D> {
             }
         }
         if g.is_null() {
-            match self.ensure_grant(&offer) {
+            match self.ensure_grant(&mints) {
                 Ok(n) => g = n,
                 Err(e) => {
                     self.fail(format!("the wallet: {e}"));
@@ -458,29 +594,68 @@ impl<D: Deps> Engine<D> {
     /// nothing (the coins come back). Once sent, the node is paid; only the change returns.
     pub fn chat_cancellable(&self, input: &Value, cancelled: &dyn Fn() -> bool) -> Result<Value, String> {
         let body = outgoing(input, self.cfg.default_max_tokens)?;
-        let offer = self.offer()?;
-        let model = body["model"].as_str().ok_or("model is needed")?;
-        let price = offer.models.get(model).map(|m| m.1).ok_or_else(|| format!("the node has no model {model}"))?;
+        let model = body["model"].as_str().ok_or("model is needed")?.to_string();
         let grant = self.st.lock().unwrap().grant.clone().ok_or("set up the wallet grant first (Cashu Wallet → Apps)")?;
-        let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-        let mut need = prepay(price, &body);
-        if need > self.cfg.max_per_request {
-            return Err(format!("this could cost {need} {}; the limit per request is {}", self.cfg.unit, self.cfg.max_per_request));
+        self.fetch_due(true);
+        let mint = self.grant_mint();
+        let with_model: Vec<(usize, Offer)> = self.offers("").into_iter().filter(|(_, o)| o.models.contains_key(&model)).collect();
+        if with_model.is_empty() {
+            return Err(if self.offers("").is_empty() { "no Routstr node has answered yet; try again in a minute".to_string() } else { format!("no Routstr node offers {model} now; pick another model") });
         }
+        // Cheapest first; a node that failed in the last minutes after the others.
+        let now = now_ms();
+        let mut cands: Vec<(bool, u64, usize, Price)> = with_model
+            .iter()
+            .filter(|(_, o)| mint.is_empty() || o.mints.contains(&mint))
+            .map(|(i, o)| {
+                let p = o.models[&model].1;
+                let failed = self.seen.lock().unwrap()[*i].failed.as_ref().is_some_and(|(at, _)| now.saturating_sub(*at) < FAILED_MS);
+                (failed, prepay(p, &body), *i, p)
+            })
+            .collect();
+        if cands.is_empty() {
+            let names: Vec<String> = with_model.iter().map(|(i, _)| self.label(*i)).take(4).collect();
+            return Err(format!("the nodes that offer {model} ({}) don't take coins from your mint; pick another model, or move sats to a mint they take", names.join(", ")));
+        }
+        cands.sort_by_key(|c| (c.0, c.1, c.2));
+        if cands.iter().all(|c| c.1 > self.cfg.max_per_request) {
+            return Err(format!("this could cost {} {}; the limit per request is {}", cands[0].1, self.cfg.unit, self.cfg.max_per_request));
+        }
+        let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+        let mut misses = vec![];
+        for (_, need, i, price) in cands.into_iter().filter(|c| c.1 <= self.cfg.max_per_request).take(TRIES_PER_ANSWER) {
+            match self.chat_at(i, &bytes, price, need, &grant, cancelled) {
+                Ok(v) => return Ok(v),
+                Err(Miss::Stop(e)) => return Err(e),
+                Err(Miss::Next(e)) => {
+                    self.missed(i, &e);
+                    misses.push(format!("{}: {e}", self.label(i)));
+                }
+            }
+        }
+        let e = format!("no Routstr node could answer with {model} right now; nothing was spent (tried {})", misses.join("; "));
+        self.fail(e.clone());
+        Err(e)
+    }
+
+    /// One try at node `i`.
+    #[allow(clippy::too_many_arguments)]
+    fn chat_at(&self, i: usize, bytes: &[u8], price: Price, mut need: u64, grant: &str, cancelled: &dyn Fn() -> bool) -> Result<Value, Miss> {
+        let stop = |e: &str| Miss::Stop(e.to_string());
         // Reach the node before paying, on the circuit the request will use: a fresh onion circuit
         // sometimes fails to build, and failing here costs nothing.
         let iso = {
             let mut b = [0u8; 8];
-            getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+            getrandom::fill(&mut b).map_err(|e| stop(&e.to_string()))?;
             format!("chat-{}", hex::encode(b))
         };
         // Each of the node's addresses twice; the request then goes where the node answered.
         let mut reached = Err(String::new());
         let mut node = String::new();
-        'tries: for n in self.nodes() {
+        'tries: for n in self.addrs(i) {
             for _ in 0..2 {
                 if cancelled() {
-                    return Err("cancelled".into());
+                    return Err(stop("cancelled"));
                 }
                 reached = self.deps.http("GET", &format!("{n}/v1/info"), &[], &[], &iso).and_then(|a| if a.status == 200 { Ok(()) } else { Err(format!("HTTP {}", a.status)) });
                 if reached.is_ok() {
@@ -489,34 +664,44 @@ impl<D: Deps> Engine<D> {
                 }
             }
         }
-        reached.map_err(|e| format!("the node can't be reached over Tor right now, at any of its addresses (nothing was paid; try again in a minute): {e}"))?;
-        self.answered_at(&node);
+        reached.map_err(|e| Miss::Next(format!("can't be reached over Tor ({e})")))?;
+        self.answered_at(i, &node);
         // Once more if the node asks for a larger prepayment than guessed (it says how much).
         for attempt in 0..2 {
             if need > self.cfg.max_per_request {
-                return Err(format!("this could cost {need} {}; the limit per request is {}", self.cfg.unit, self.cfg.max_per_request));
+                return Err(Miss::Next(format!("it asks for {need} {}, over the limit per request", self.cfg.unit)));
             }
             if cancelled() {
-                return Err("cancelled".into());
+                return Err(stop("cancelled"));
             }
-            let paid = self.deps.wallet("spend", &[json!(grant), json!(need)]).inspect_err(|e| self.fail(format!("the wallet: {e}")))?;
-            let token = paid["token"].as_str().ok_or("the wallet gave no token")?.to_string();
+            let paid = self.deps.wallet("spend", &[json!(grant), json!(need)]).inspect_err(|e| self.fail(format!("the wallet: {e}"))).map_err(|e| stop(&e))?;
+            let token = paid["token"].as_str().ok_or_else(|| stop("the wallet gave no token"))?.to_string();
             let value = paid["amount"].as_u64().unwrap_or(need);
+            self.note(|s| {
+                s.paid_to.insert(token.clone(), self.nodes[i].urls[0].clone());
+            });
             if cancelled() {
                 let _ = self.deps.wallet("reclaim", &[json!(token)]);
-                return Err("cancelled".into());
+                self.note(|s| {
+                    s.paid_to.remove(&token);
+                });
+                return Err(stop("cancelled"));
             }
             let headers = vec![("content-type".to_string(), "application/json".to_string()), ("x-cashu".to_string(), token.clone())];
-            let answer = match self.deps.http("POST", &format!("{node}/v1/chat/completions"), &headers, &bytes, &iso) {
+            let answer = match self.deps.http("POST", &format!("{node}/v1/chat/completions"), &headers, bytes, &iso) {
                 Ok(a) if a.body.len() > MAX_ANSWER_BYTES => {
                     self.recover(&token);
-                    return Err("the node's answer is too large".into());
+                    return Err(stop("the node's answer is too large"));
                 }
                 Ok(a) => a,
                 Err(e) => {
                     let back = self.recover(&token);
                     self.note(|s| s.spent += back.map_or(0, |b| value.saturating_sub(b)));
-                    return Err(format!("the node: {e}"));
+                    // All of it back: the node never took the request, another may.
+                    if back == Some(value) {
+                        return Err(Miss::Next(format!("the request was lost ({e})")));
+                    }
+                    return Err(stop(&format!("the node {}: {e}", self.label(i))));
                 }
             };
             let v = answer.json();
@@ -530,10 +715,9 @@ impl<D: Deps> Engine<D> {
                     }
                 }
             }
-            // Settle the payment before anything else can fail. No change header: ask the node for
-            // it, else take the coins back; whatever comes back is what the request cost.
-            // The change: in the X-Cashu header, or, when the node's own provider failed, as a full refund
-            // in the error body (routstr-core: error.refund_token); else ask the node for it.
+            // Settle the payment before anything else can fail. The change: in the X-Cashu header,
+            // or, when the node's own provider failed, as a full refund in the error body
+            // (routstr-core: error.refund_token); else ask the node for it, or take the coins back.
             let refund = v["error"]["refund_token"].as_str().or(detail["error"]["refund_token"].as_str()).filter(|c| c.starts_with("cashu")).map(str::to_string);
             let back = match answer.header("x-cashu").filter(|c| !c.trim().is_empty()).map(str::to_string).or(refund) {
                 Some(c) => self.collect(&token, &c),
@@ -542,23 +726,28 @@ impl<D: Deps> Engine<D> {
             let pending = back.is_none();
             let cost = value.saturating_sub(back.unwrap_or(0));
             if answer.status != 200 {
-                let msg = detail["error"]["message"].as_str().or(detail["error"].as_str()).or(detail["message"].as_str()).or(v["detail"].as_str()).map(|m| m.chars().take(300).collect::<String>()).unwrap_or_else(|| format!("HTTP {}", answer.status));
+                let msg = detail["error"]["message"].as_str().or(detail["error"].as_str()).or(detail["message"].as_str()).or(v["detail"].as_str()).map(|m| m.chars().filter(|c| !c.is_control()).take(300).collect::<String>()).unwrap_or_else(|| format!("HTTP {}", answer.status));
                 if !pending {
                     self.note(|s| s.spent += cost);
                 }
-                // the node's provider failed: say so, and that the payment came back
                 let up = v["error"]["upstream_status"].as_u64().or(detail["error"]["upstream_status"].as_u64());
-                if v["error"]["type"] == "upstream_error" || up.is_some() {
-                    let back_note = if pending { "your payment is being returned" } else { "your payment came back" };
-                    return Err(format!("the Routstr node's provider couldn't answer{} ({back_note}). Try again, or pick another model.", up.map(|c| format!(" (HTTP {c})")).unwrap_or_default()));
+                let what = if v["error"]["type"] == "upstream_error" || up.is_some() {
+                    format!("its provider couldn't answer{}", up.map(|c| format!(" (HTTP {c})")).unwrap_or_default())
+                } else {
+                    format!("{msg} (HTTP {})", answer.status)
+                };
+                // The payment came back whole: another node may be tried at no cost.
+                if !pending && cost == 0 {
+                    return Err(Miss::Next(what));
                 }
-                return Err(format!("the node: {msg}"));
+                let back_note = if pending { "your payment is being returned" } else { "the rest of your payment came back" };
+                return Err(stop(&format!("the Routstr node {}: {what} ({back_note})", self.label(i))));
             }
             if !v["choices"].is_array() {
                 if !pending {
                     self.note(|s| s.spent += cost);
                 }
-                return Err("the node's answer is not a chat completion".into());
+                return Err(stop("the node's answer is not a chat completion"));
             }
             let u = &v["usage"];
             let fair = price.cost(u["prompt_tokens"].as_u64().unwrap_or(0), u["completion_tokens"].as_u64().unwrap_or(0));
@@ -574,6 +763,7 @@ impl<D: Deps> Engine<D> {
                 }
                 s.overcharged += over;
             });
+            self.seen.lock().unwrap()[i].failed = None;
             if let Ok(n) = self.grant_state() {
                 *self.grant_seen.lock().unwrap() = n;
             }
@@ -583,9 +773,9 @@ impl<D: Deps> Engine<D> {
                 o.remove("id");
                 o.remove("system_fingerprint");
             }
-            return Ok(json!({ "response": resp, "cost": cost, "fair": fair, "overcharged": over, "changePending": pending }));
+            return Ok(json!({ "response": resp, "cost": cost, "fair": fair, "overcharged": over, "changePending": pending, "node": self.label(i) }));
         }
-        Err("the node wants more than it said".into())
+        Err(Miss::Next("it wants more than it said".into()))
     }
 
     /// Takes change into the wallet, keeping it on disk first: a failed settle is retried by
@@ -619,6 +809,7 @@ impl<D: Deps> Engine<D> {
     fn landed(&self, token: &str, back: u64) {
         self.note(|s| {
             s.unsettled.remove(token);
+            s.paid_to.remove(token);
             if let Some((value, fair)) = s.owed.remove(token) {
                 let cost = value.saturating_sub(back);
                 s.spent += cost;
@@ -627,13 +818,27 @@ impl<D: Deps> Engine<D> {
         });
     }
 
+    /// Where to ask for a payment's refund: the addresses of the node it went to. A payment from
+    /// before nodes were recorded went to the first node.
+    fn refund_addrs(&self, token: &str) -> Vec<String> {
+        let to = self.st.lock().unwrap().paid_to.get(token).cloned();
+        match to {
+            Some(key) => match self.nodes.iter().position(|n| n.urls[0] == key) {
+                Some(i) => self.addrs(i),
+                None => check_node(&key).map(|u| vec![u]).unwrap_or_default(),
+            },
+            None if !self.nodes.is_empty() => self.addrs(0),
+            None => vec![],
+        }
+    }
+
     /// After a lost answer, or none with the answer: the node keeps the change for the payment
     /// (RIP-01 refund by the paying token); a node that never saw it gives the coins back to us.
     /// `Some(amount back)` when done, `None` when still to retry.
     pub fn recover(&self, token: &str) -> Option<u64> {
         // any address of the node will do: it is the same node, holding the same refunds
         let mut got = Err("the node has no usable address".to_string());
-        for n in self.nodes() {
+        for n in self.refund_addrs(token) {
             got = self.deps.http("POST", &format!("{n}/v1/balance/refund"), &[("x-cashu".into(), token.into())], &[], "recover");
             if got.is_ok() {
                 break;
@@ -663,7 +868,13 @@ impl<D: Deps> Engine<D> {
         // The node doesn't know the payment (404), or couldn't be asked: take the coins back. If
         // the node did take them, this fails and the refund is asked for again later.
         match self.deps.wallet("reclaim", &[json!(token)]) {
-            Ok(v) => Some(v["amount"].as_u64().unwrap_or(0)),
+            Ok(v) => {
+                let back = v["amount"].as_u64().unwrap_or(0);
+                self.note(|s| {
+                    s.paid_to.remove(token);
+                });
+                Some(back)
+            }
             Err(e) if e.contains("no such pending token") => Some(0),
             Err(e) => {
                 self.fail(format!("coins not recovered yet: {e}"));
@@ -676,38 +887,60 @@ impl<D: Deps> Engine<D> {
     pub fn describe(&self) -> Value {
         let s = self.st.lock().unwrap().clone();
         let grant = self.grant_seen.lock().unwrap().clone();
-        let offer = self.offer.lock().unwrap().clone().map(|(o, _)| o);
-        let ready = grant["state"] == "active" && offer.is_some();
+        let mint = self.grant_mint();
+        let all = self.offers("");
+        let usable = self.offers(&mint);
+        let names: Vec<String> = usable.iter().map(|(i, _)| self.label(*i)).collect();
+        let ready = grant["state"] == "active" && !usable.is_empty();
         let mut setup = vec![];
         if grant["state"] != "active" {
-            setup.push(json!({ "label": "Allow it to pay", "help": if grant["state"] == "pending" { "Open Cashu Wallet → Apps, pick a mint where you have sats, and allow routstr_core (up to the weekly limit)." } else { "Install Cashu Wallet, then allow routstr_core there." } }));
+            setup.push(json!({ "label": "Allow it to pay", "help": if grant["state"] == "pending" { "Open Cashu Wallet → Apps, pick a mint where you have sats, and allow routstr_core (up to the weekly limit)." } else { "Install the Cashu Wallet app, then allow routstr_core there (Cashu Wallet → Apps)." } }));
         }
         let short = s.last_error.as_deref().is_some_and(|e| e.contains("top up") || e.contains("over the limit"));
         if grant["state"] == "active" && (s.requests == 0 || short) {
-            let mint = grant["mint"].as_str().unwrap_or("").to_string();
-            setup.push(json!({ "label": "Fund it", "value": mint, "help": format!("It pays from this mint (the one you picked in Cashu Wallet). Top up there: Top up → this mint, unit {}, bolt11, pay the Lightning invoice, Check. A short answer costs about a sat. To pay from another mint, revoke routstr_core in Cashu Wallet → Apps; it asks again and you pick.", self.cfg.unit) }));
+            let m = grant["mint"].as_str().unwrap_or("").to_string();
+            setup.push(json!({ "label": "Fund it", "value": m, "help": format!("It pays from this mint (the one you picked in Cashu Wallet). Top up there: Top up → this mint, unit {}, bolt11, pay the Lightning invoice, Check. A short answer costs about a sat. To pay from another mint, revoke routstr_core in Cashu Wallet → Apps; it asks again and you pick.", self.cfg.unit) }));
         }
-        if offer.is_none() {
-            setup.push(json!({ "label": "Reach the node", "value": self.cfg.node, "help": "Waiting for the Routstr node to answer over Tor (the first time can take a minute)." }));
+        if all.is_empty() {
+            setup.push(json!({ "label": "Reach the nodes", "value": format!("{} nodes", self.nodes.len()), "help": "Waiting for the Routstr nodes to answer over Tor (the first time can take a minute)." }));
+        } else if grant["state"] == "active" && usable.is_empty() {
+            setup.push(json!({ "label": "Pick another mint", "value": grant["mint"], "help": "None of the Routstr nodes that answer now takes coins from this mint. Revoke routstr_core in Cashu Wallet → Apps and pick another mint when it asks again, or wait for the nodes to come back." }));
         }
+        let name = match names.as_slice() {
+            [] => "Routstr".to_string(),
+            [one] if !one.is_empty() => format!("Routstr ({one})"),
+            many => format!("Routstr ({} nodes)", many.len()),
+        };
         json!({
             "protocol": "ai-connector/1",
-            "name": format!("Routstr{}", offer.as_ref().filter(|o| !o.name.is_empty()).map(|o| format!(" ({})", o.name)).unwrap_or_default()),
+            "name": name,
             "privacy": "standard",
             "ready": ready,
             "setup": setup,
-            "note": "Paid per answer with Cashu e-cash, over Tor: the Routstr node and the provider behind it read the prompt, but don't learn who sent it.",
-            "stats": { "requests": s.requests, "spent": s.spent, "overcharged": s.overcharged, "unit": self.cfg.unit, "left": grant["left"], "lastError": s.last_error, "node": self.cfg.node },
+            "note": "Paid per answer with Cashu e-cash, over Tor: the Routstr node and the provider behind it read the prompt, but don't learn who sent it. Any node that has the model and takes your mint answers; another is tried when one fails.",
+            "stats": { "requests": s.requests, "spent": s.spent, "overcharged": s.overcharged, "unit": self.cfg.unit, "left": grant["left"], "lastError": s.last_error, "node": names.join(", "), "nodes": names.len(), "known": self.nodes.len() },
         })
     }
 
-    /// From what the last refresh learnt (no network: this answers on the dispatching thread).
+    /// From what the last refresh learnt (no network: this answers on the dispatching thread):
+    /// every model a node that takes the grant's mint offers, at the lowest price listed.
     pub fn models(&self) -> Result<Value, String> {
-        let o = self.offer.lock().unwrap().clone().map(|(o, _)| o).ok_or("the node hasn't answered yet")?;
+        let offers = self.offers(&self.grant_mint());
+        if offers.is_empty() {
+            return Err(if self.offers("").is_empty() { "no Routstr node has answered yet".into() } else { "no Routstr node that answers takes coins from your mint".into() });
+        }
+        let mut best: BTreeMap<String, (String, Price)> = BTreeMap::new();
+        for (_, o) in &offers {
+            for (id, (name, p)) in &o.models {
+                let cheaper = best.get(id).is_none_or(|(_, b)| p.prompt + p.completion < b.prompt + b.completion);
+                if cheaper {
+                    best.insert(id.clone(), (name.clone(), *p));
+                }
+            }
+        }
         let round = |x: f64| (x * 1e6 * 100.0).round() / 100.0;
         Ok(Value::Array(
-            o.models
-                .iter()
+            best.iter()
                 .map(|(id, (name, p))| json!({ "id": id, "name": name, "privacy": "standard", "tools": false, "jsonSchema": false, "price": { "in": round(p.prompt), "out": round(p.completion), "per": 1_000_000, "request": p.request }, "unit": self.cfg.unit }))
                 .collect(),
         ))
@@ -827,9 +1060,13 @@ mod tests {
         }
     }
 
+    fn one(urls: &[&str]) -> Config {
+        Config { nodes: vec![node("", urls)], ..Config::default() }
+    }
+
     fn engine(f: Fake) -> (Engine<Fake>, tempfile::TempDir) {
         let d = tempfile::tempdir().unwrap();
-        let e = Engine::open(f, Config { node: "http://n.onion".into(), ..Config::default() }, d.path().join("s.json")).unwrap();
+        let e = Engine::open(f, one(&["http://n.onion"]), d.path().join("s.json")).unwrap();
         e.st.lock().unwrap().grant = Some("G".into());
         (e, d)
     }
@@ -845,7 +1082,8 @@ mod tests {
     #[test]
     fn the_offer_keeps_chat_models_only() {
         let (e, _d) = engine(fake());
-        let o = e.offer().unwrap();
+        e.fetch_due(false);
+        let o = e.offers("")[0].1.clone();
         assert_eq!(o.models.keys().collect::<Vec<_>>(), vec!["m"]);
         assert_eq!(o.name, "Test node");
         let ms = e.models().unwrap();
@@ -857,10 +1095,9 @@ mod tests {
     fn a_node_that_refuses_our_mint_is_not_used() {
         // Only when config.json names a mint: by default any mint the node takes will do.
         let (mut e, _d) = engine(Fake { mints: r#"["https://other.mint"]"#, ..fake() });
-        assert!(e.offer().is_ok());
         e.cfg.mint = "https://mint.minibits.cash/Bitcoin".into();
-        *e.offer.lock().unwrap() = None;
-        assert!(e.offer().unwrap_err().contains("doesn't take coins"));
+        assert!(!e.refresh());
+        assert!(e.st.lock().unwrap().last_error.as_deref().unwrap_or("").contains("takes coins from"));
         assert!(e.chat(&req()).is_err());
         assert!(!log(&e).iter().any(|l| l.starts_with("wallet spend")));
     }
@@ -961,11 +1198,12 @@ mod tests {
             }
         }
         let d = tempfile::tempdir().unwrap();
-        let e = Engine::open(Down(M::new(vec![])), Config::default(), d.path().join("s.json")).unwrap();
+        let cfg = Config { nodes: vec![node("A", &["http://a.onion", "https://a.example.org"]), node("B", &["http://b.onion"])], ..Config::default() };
+        let e = Engine::open(Down(M::new(vec![])), cfg, d.path().join("s.json")).unwrap();
         e.st.lock().unwrap().grant = Some("G".into());
         let err = e.chat(&req()).unwrap_err();
-        assert!(err.contains("nothing was paid"), "{err}");
-        assert_eq!(e.deps.0.lock().unwrap().len(), 4, "twice at each of the node's two addresses");
+        assert!(err.contains("nothing was spent") && err.contains("A: can't be reached") && err.contains("B: can't be reached"), "{err}");
+        assert_eq!(e.deps.0.lock().unwrap().len(), 6, "twice at each address of each node");
     }
 
     #[test]
@@ -992,7 +1230,7 @@ mod tests {
             }
         }
         let d = tempfile::tempdir().unwrap();
-        let cfg = Config { node: "http://abc.onion".into(), alternates: vec!["https://node.example.org".into()], ..Config::default() };
+        let cfg = one(&["http://abc.onion", "https://node.example.org"]);
         let e = Engine::open(Half(M::new(vec![])), cfg, d.path().join("s.json")).unwrap();
         e.st.lock().unwrap().grant = Some("G".into());
         let r = e.chat(&req()).unwrap();
@@ -1001,7 +1239,7 @@ mod tests {
         assert!(log.iter().any(|l| l == "POST https://node.example.org/v1/chat/completions"), "{log:?}");
         assert!(!log.iter().any(|l| l.starts_with("POST http://abc.onion")), "{log:?}");
         // the address that answered is tried first next time
-        assert_eq!(e.node().unwrap(), "https://node.example.org");
+        assert_eq!(e.addrs(0)[0], "https://node.example.org");
     }
 
     #[test]
@@ -1027,10 +1265,10 @@ mod tests {
             }
         }
         let d = tempfile::tempdir().unwrap();
-        let e = Engine::open(Up(M::new(vec![])), Config { node: "http://n.onion".into(), alternates: vec![], ..Config::default() }, d.path().join("s.json")).unwrap();
+        let e = Engine::open(Up(M::new(vec![])), one(&["http://n.onion"]), d.path().join("s.json")).unwrap();
         e.st.lock().unwrap().grant = Some("G".into());
         let err = e.chat(&req()).unwrap_err();
-        assert!(err.contains("provider couldn't answer (HTTP 503)") && err.contains("came back"), "{err}");
+        assert!(err.contains("provider couldn't answer (HTTP 503)") && err.contains("nothing was spent"), "{err}");
         let log = e.deps.0.lock().unwrap().clone();
         assert!(log.iter().any(|l| l == "wallet settle \"cashuBREFUND\""), "{log:?}");
         assert!(!log.iter().any(|l| l.ends_with("/v1/balance/refund")), "no extra round trip: {log:?}");
@@ -1082,5 +1320,115 @@ mod tests {
         let d = e.describe();
         let fund = d["setup"].as_array().unwrap().iter().find(|s| s["label"] == "Fund it").cloned().unwrap();
         assert_eq!(fund["value"], "https://cashu.cz");
+    }
+
+    #[test]
+    fn the_node_list_keeps_public_addresses_once() {
+        let cfg = Config {
+            node: "http://legacy.onion".into(),
+            nodes: vec![node("bad", &["http://127.0.0.1:8000", "http://169.254.169.254.nip.io"]), node("A", &["https://a.example.org/", "http://a.onion", "https://a.example.org"]), node("dup", &["http://a.onion"])],
+            ..Config::default()
+        };
+        let l = cfg.node_list();
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert_eq!(l[0].urls, vec!["http://legacy.onion"]);
+        assert_eq!(l[1].urls, vec!["https://a.example.org", "http://a.onion"]);
+        assert!(Config::default().node_list().len() >= 5);
+    }
+
+    /// Two nodes: `fails` answers with a provider failure (all coins back), the other with Paris.
+    struct Two {
+        log: M<Vec<String>>,
+        fails: &'static str,
+        mints_b: &'static str,
+    }
+    impl Deps for Two {
+        fn http(&self, m: &str, url: &str, h: &[(String, String)], _b: &[u8], _i: &str) -> Result<Answer, String> {
+            let paid = h.iter().find(|(k, _)| k == "x-cashu").map(|(_, v)| v.clone()).unwrap_or_default();
+            self.log.lock().unwrap().push(format!("{m} {url} {paid}"));
+            let mints = if url.contains("b.example.org") { self.mints_b } else { r#"["https://cashu.cz"]"# };
+            if url.ends_with("/v1/info") {
+                return Ok(Answer { status: 200, headers: vec![], body: format!(r#"{{"mints":{mints}}}"#).into_bytes() });
+            }
+            if url.ends_with("/v1/models") {
+                // a.example.org is cheaper, so it is tried first
+                let p = if url.contains("a.example.org") { "0.0001" } else { "0.001" };
+                return Ok(Answer { status: 200, headers: vec![], body: format!(r#"{{"data":[{{"id":"m","sats_pricing":{{"prompt":{p},"completion":{p}}}}},{{"id":"only-{}","sats_pricing":{{"prompt":0.001,"completion":0.001}}}}]}}"#, if url.contains("a.") { "a" } else { "b" }).into_bytes() });
+            }
+            if url.ends_with("/v1/balance/refund") {
+                return Ok(Answer { status: 404, headers: vec![], body: b"{}".to_vec() });
+            }
+            if url.contains(self.fails) {
+                let body = json!({ "error": { "type": "upstream_error", "upstream_status": 402, "refund_token": format!("cashuB{paid}") } });
+                return Ok(Answer { status: 502, headers: vec![], body: body.to_string().into_bytes() });
+            }
+            let body = json!({ "choices": [{ "message": { "role": "assistant", "content": "Paris" } }], "usage": { "prompt_tokens": 5, "completion_tokens": 1 } });
+            Ok(Answer { status: 200, headers: vec![("x-cashu".into(), "CHANGE".into())], body: body.to_string().into_bytes() })
+        }
+        fn wallet(&self, method: &str, args: &[Value]) -> Result<Value, String> {
+            let mut log = self.log.lock().unwrap();
+            log.push(format!("wallet {method} {}", args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ")));
+            let n = log.iter().filter(|l| l.starts_with("wallet spend")).count();
+            match method {
+                "spend" => Ok(json!({ "token": format!("TOKEN{n}"), "amount": args[1] })),
+                // a refund in the error body is all of the payment
+                "settle" if args[1].as_str().is_some_and(|c| c.starts_with("cashuB")) => Ok(json!({ "amount": 1000 })),
+                "settle" => Ok(json!({ "amount": 0 })),
+                "reclaim" => Ok(json!({ "amount": 1000 })),
+                _ => Err(format!("unexpected {method}")),
+            }
+        }
+    }
+
+    fn two(fails: &'static str, mints_b: &'static str) -> (Engine<Two>, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = Config { nodes: vec![node("A", &["https://a.example.org"]), node("B", &["https://b.example.org"])], ..Config::default() };
+        let e = Engine::open(Two { log: M::new(vec![]), fails, mints_b }, cfg, d.path().join("s.json")).unwrap();
+        e.st.lock().unwrap().grant = Some("G".into());
+        *e.grant_seen.lock().unwrap() = json!({ "state": "active", "mint": "https://cashu.cz/" });
+        (e, d)
+    }
+
+    #[test]
+    fn a_failing_provider_hands_the_request_to_another_node() {
+        let (e, _d) = two("a.example.org", r#"["https://cashu.cz"]"#);
+        let r = e.chat(&req()).unwrap();
+        assert_eq!(r["response"]["choices"][0]["message"]["content"], "Paris");
+        assert_eq!(r["node"], "B");
+        let log = e.deps.log.lock().unwrap().clone();
+        let posts: Vec<_> = log.iter().filter(|l| l.starts_with("POST") && l.contains("/chat/")).collect();
+        assert!(posts[0].starts_with("POST https://a.example.org") && posts[1].starts_with("POST https://b.example.org"), "{log:?}");
+        assert!(log.iter().any(|l| l == "wallet settle \"TOKEN1\" \"cashuBTOKEN1\""), "{log:?}");
+        assert_eq!(e.st.lock().unwrap().spent, 0 + r["cost"].as_u64().unwrap());
+        assert!(e.st.lock().unwrap().paid_to.is_empty(), "settled payments forget their node");
+        // A, which just failed, is tried after B next time
+        let r = e.chat(&req()).unwrap();
+        assert_eq!(r["node"], "B");
+    }
+
+    #[test]
+    fn only_nodes_that_take_the_grants_mint_are_used() {
+        let (e, _d) = two("nothing", r#"["https://mint.minibits.cash/Bitcoin"]"#);
+        e.fetch_due(false);
+        let ids: Vec<String> = e.models().unwrap().as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ids, vec!["m", "only-a"], "B doesn't take cashu.cz");
+        let err = e.chat(&json!({ "model": "only-b", "messages": [{ "role": "user", "content": "x" }] })).unwrap_err();
+        assert!(err.contains("don't take coins from your mint") && err.contains("B"), "{err}");
+        assert!(!e.deps.log.lock().unwrap().iter().any(|l| l.starts_with("wallet spend")));
+        // the grant offers every mint some node takes
+        assert_eq!(Engine::<Two>::mint_choices(&e.offers("")), vec!["https://cashu.cz", "https://mint.minibits.cash/Bitcoin"]);
+        let d = e.describe();
+        assert_eq!(d["name"], "Routstr (A)");
+    }
+
+    #[test]
+    fn a_refund_is_asked_for_where_the_coins_went() {
+        let (e, _d) = two("nothing", r#"["https://cashu.cz"]"#);
+        e.fetch_due(false);
+        e.st.lock().unwrap().paid_to.insert("T".into(), "https://b.example.org".into());
+        e.recover("T");
+        let log = e.deps.log.lock().unwrap().clone();
+        assert!(log.iter().any(|l| l == "POST https://b.example.org/v1/balance/refund T"), "{log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("POST https://a.example.org/v1/balance")), "{log:?}");
     }
 }
