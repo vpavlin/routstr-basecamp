@@ -144,6 +144,11 @@ pub fn check_node(url: &str) -> Result<String, String> {
         _ => host_port,
     }
     .to_ascii_lowercase();
+    // "host." is the same host to a resolver: judge it without the dot; empty labels are refused.
+    let host = host.strip_suffix('.').unwrap_or(&host).to_string();
+    if host.split('.').any(|l| l.is_empty()) {
+        return Err("bad host name in the node URL".into());
+    }
     if host.is_empty() || !host.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-') {
         return Err("the node must be named by a host name, not an address".into());
     }
@@ -324,6 +329,11 @@ pub struct Engine<D: Deps> {
     active: Mutex<Vec<String>>,
     /// One save at a time (they share the .tmp file).
     saving: Mutex<()>,
+    /// Tokens a refresh is settling right now (two refreshes may run at once).
+    settling: Mutex<std::collections::BTreeSet<String>>,
+    /// Owed change whose payment the wallet didn't list at the last refresh (expired on the second miss,
+    /// so a payment made between the wallet's answer and the check is not mistaken for a lost one).
+    owed_missing: Mutex<std::collections::BTreeSet<String>>,
 }
 
 fn norm_mint(u: &str) -> String {
@@ -367,7 +377,7 @@ impl<D: Deps> Engine<D> {
         let nodes = cfg.node_list();
         let active = Mutex::new(nodes.iter().map(|n| n.urls[0].clone()).collect());
         let seen = Mutex::new(vec![Seen::default(); nodes.len()]);
-        let e = Engine { deps, cfg, nodes, file, st: Mutex::new(st), seen, grant_seen: Mutex::new(Value::Null), active, saving: Mutex::new(()) };
+        let e = Engine { deps, cfg, nodes, file, st: Mutex::new(st), seen, grant_seen: Mutex::new(Value::Null), active, saving: Mutex::new(()), settling: Mutex::new(Default::default()), owed_missing: Mutex::new(Default::default()) };
         e.save()?;
         Ok(e)
     }
@@ -606,21 +616,44 @@ impl<D: Deps> Engine<D> {
         *self.grant_seen.lock().unwrap() = g.clone();
         let unsettled: Vec<(String, String)> = self.st.lock().unwrap().unsettled.clone().into_iter().collect();
         for (t, c) in unsettled {
-            self.collect(&t, &c);
+            self.once(&t, || self.collect(&t, &c));
         }
         // Payments left open by a lost answer or a restart.
         if let Ok(st) = self.deps.wallet("status", &[]) {
-            for p in st["pending"].as_array().into_iter().flatten() {
-                let age = now_ms().saturating_sub(p["at"].as_u64().unwrap_or(0));
+            let now = now_ms();
+            let pending: Vec<&Value> = st["pending"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+            for p in &pending {
+                // No time, or one that isn't milliseconds since 2020 up to now: don't guess its age.
+                let Some(at) = p["at"].as_u64().filter(|a| *a > 1_577_836_800_000 && *a <= now) else { continue };
+                let age = now - at;
                 if let Some(t) = p["token"].as_str().filter(|t| !self.st.lock().unwrap().unsettled.contains_key(*t)) {
                     if age > GIVE_UP_MS {
                         // The node never settled it: take back whatever the mint still has unspent.
-                        if self.take_back(t).is_none() {
+                        if self.once(t, || self.take_back(t)).is_none() {
                             self.fail("a payment the node never settled can't be taken back yet".into());
                         }
                     } else if age > 600_000 {
-                        self.recover(t);
+                        self.once(t, || self.recover(t));
                     }
+                }
+            }
+            // Change still owed for a payment the wallet no longer holds: it never came, so the
+            // whole payment counts as spent (shown, not silently dropped).
+            if st["pending"].is_array() {
+                let open: std::collections::BTreeSet<&str> = pending.iter().filter_map(|p| p["token"].as_str()).collect();
+                let gone: Vec<String> = {
+                    let s = self.st.lock().unwrap();
+                    s.owed.keys().filter(|t| !open.contains(t.as_str()) && !s.unsettled.contains_key(*t)).cloned().collect()
+                };
+                let mut missing = self.owed_missing.lock().unwrap();
+                let before = std::mem::take(&mut *missing);
+                for t in gone {
+                    if self.settling.lock().unwrap().contains(&t) || !before.contains(&t) {
+                        missing.insert(t);
+                        continue;
+                    }
+                    self.fail("change for an answer never arrived; counted as spent".into());
+                    self.landed(&t, 0);
                 }
             }
         }
@@ -837,6 +870,11 @@ impl<D: Deps> Engine<D> {
     /// Takes change into the wallet, keeping it on disk first: a failed settle is retried by
     /// `refresh`, never lost. `Some(amount back)` once the wallet has it.
     pub fn collect(&self, token: &str, change: &str) -> Option<u64> {
+        self.collect_from(token, change, false)
+    }
+
+    /// `asked`: this change already came from the refund endpoint (don't ask the node again).
+    fn collect_from(&self, token: &str, change: &str, asked: bool) -> Option<u64> {
         self.note(|s| {
             s.unsettled.insert(token.to_string(), change.to_string());
         });
@@ -850,10 +888,18 @@ impl<D: Deps> Engine<D> {
                 self.landed(token, 0);
                 Some(0)
             }
+            // Change we can't use is not the end of the payment: the node still owes it. Ask the
+            // node that was paid for the refund, then let the mint decide; keep paid_to until then.
             Err(e) if e.contains("not a Cashu token") || e.contains("another mint") || e.contains("already spent") || e.contains("not your token") => {
-                self.landed(token, 0);
                 self.fail(format!("the node's change is unusable: {e}"));
-                Some(0)
+                self.note(|s| {
+                    s.unsettled.remove(token);
+                });
+                if asked {
+                    self.take_back(token)
+                } else {
+                    self.recover(token)
+                }
             }
             Err(e) => {
                 self.fail(format!("change not collected yet: {e}"));
@@ -910,7 +956,7 @@ impl<D: Deps> Engine<D> {
                         // No change in the answer: the node's word alone doesn't write the token off;
                         // the mint decides (an unspent token comes back, a spent one is closed).
                         return match c {
-                            Some(c) => self.collect(token, &c),
+                            Some(c) => self.collect_from(token, &c, true),
                             None => self.take_back(token),
                         };
                     }
@@ -937,6 +983,16 @@ impl<D: Deps> Engine<D> {
             self.fail(format!("the refund can't be asked for yet: {e}"));
         }
         None
+    }
+
+    /// Runs `f` unless another refresh is already settling this token.
+    fn once(&self, token: &str, f: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        if !self.settling.lock().unwrap().insert(token.to_string()) {
+            return None;
+        }
+        let r = f();
+        self.settling.lock().unwrap().remove(token);
+        r
     }
 
     /// Asks the wallet to swap the paying token back. The mint decides: unspent coins return,
@@ -1141,6 +1197,7 @@ mod tests {
                 "spend" => Ok(json!({ "token": format!("TOKEN{n}"), "amount": args[1].as_u64().unwrap() + 1 })),
                 "settle" if *self.settle_fails.lock().unwrap() => Err("the mint is unreachable".into()),
                 "settle" if args[1] == "" => Ok(json!({ "amount": 0 })),
+                "settle" if args[1] == "GARBAGE" => Err("not a Cashu token".into()),
                 "settle" => Ok(json!({ "amount": 3 })),
                 "reclaim" => {
                     // TOKENn is the n-th spend, worth what was asked + 1
@@ -1295,6 +1352,25 @@ mod tests {
             });
             assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(false));
         });
+    }
+
+    #[test]
+    fn unusable_change_asks_the_paid_node_for_the_refund() {
+        // RS-R2-1: garbage change is not a write-off; the node that was paid is asked
+        let (e, _d) = engine(Fake { change: Some("GARBAGE".into()), refund: (404, None), ..fake() });
+        let _ = e.chat(&req());
+        let l = log(&e);
+        assert!(l.iter().any(|x| x.contains("/v1/balance/refund TOKEN1")), "{l:?}");
+        assert!(l.iter().any(|x| x.starts_with("wallet reclaim")), "{l:?}");
+        assert_eq!(e.st.lock().unwrap().spent, 0, "the mint gave every coin back");
+    }
+
+    #[test]
+    fn a_trailing_dot_is_no_way_around_the_node_check() {
+        for bad in ["https://127.0.0.1.", "https://localhost.", "https://169.254.169.254.", "https://0x7f.0.0.1.", "https://a..b.com"] {
+            assert!(check_node(bad).is_err(), "{bad}");
+        }
+        assert!(check_node("https://routstr.example.org.").is_ok());
     }
 
     #[test]

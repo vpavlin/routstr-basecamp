@@ -65,6 +65,8 @@ struct Job {
     result: Value,
     error: Option<String>,
     at: u64,
+    /// Its thread is still working (a cancelled job may still hold a paid request).
+    alive: bool,
 }
 
 #[derive(Default)]
@@ -118,11 +120,11 @@ impl RoutstrCoreImpl {
         {
             let mut j = jobs.lock().unwrap();
             let cutoff = now_ms().saturating_sub(3_600_000);
-            j.retain(|_, x| x.state == "running" || x.at > cutoff);
-            if j.values().filter(|x| x.state == "running").count() >= 8 {
+            j.retain(|_, x| x.alive || x.at > cutoff);
+            if j.values().filter(|x| x.alive).count() >= 8 {
                 return err("busy: too many requests at once");
             }
-            j.insert(id.clone(), Job { owner: owner.into(), state: "running", result: Value::Null, error: None, at: now_ms() });
+            j.insert(id.clone(), Job { owner: owner.into(), state: "running", result: Value::Null, error: None, at: now_ms(), alive: true });
         }
         let jid = id.clone();
         std::thread::spawn(move || {
@@ -131,6 +133,7 @@ impl RoutstrCoreImpl {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&cancelled))).unwrap_or_else(|_| Err("internal error".into()));
             if let Some(j) = jobs.lock().unwrap().get_mut(&jid) {
                 j.at = now_ms();
+                j.alive = false;
                 match r {
                     Ok(v) => {
                         j.state = if j.state == "cancelled" { "cancelled" } else { "done" };
@@ -359,12 +362,33 @@ impl Deps for Ipc {
             v => return Err(format!("Tor: {}", v["error"].as_str().unwrap_or("refused"))),
         };
         let deadline = Instant::now() + Duration::from_millis(TOR_REQUEST_MS + 10_000);
+        // When we stop waiting, the request is stopped too: a paid POST must not go on after
+        // the refund was asked for.
+        let give_up = |why: String| {
+            let _ = self.tor(|c, tx| c.cancel_async_with_timeout(&id, CALL, answer(tx)));
+            Err(why)
+        };
+        let mut misses = 0;
         loop {
             if Instant::now() > deadline {
-                return Err("Tor: no answer in time".into());
+                return give_up("Tor: no answer in time".into());
             }
             std::thread::sleep(Duration::from_millis(100));
-            let v = self.tor(|c, tx| c.response_async_with_timeout(&id, CALL, answer(tx)))?;
+            // One failed poll is not a lost request: the POST is still running in tor_module.
+            let v = match self.tor(|c, tx| c.response_async_with_timeout(&id, CALL, answer(tx))) {
+                Ok(v) => {
+                    misses = 0;
+                    v
+                }
+                Err(e) => {
+                    misses += 1;
+                    if misses >= 5 {
+                        return give_up(e);
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            };
             if v["ok"] != true {
                 return Err(format!("Tor: {}", v["error"].as_str().unwrap_or("refused")));
             }
