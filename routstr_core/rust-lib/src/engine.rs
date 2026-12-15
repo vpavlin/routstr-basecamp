@@ -26,6 +26,9 @@ pub fn now_ms() -> u64 {
 pub struct Config {
     /// The node (https, or plain http at an onion address).
     pub node: String,
+    /// Other addresses of the same node, tried when `node` can't be reached (a circuit to an onion
+    /// service sometimes fails to build). Always over Tor; the same node, so payments and refunds hold.
+    pub alternates: Vec<String>,
     /// The mint the wallet pays from; the node must list it in /v1/info. Empty (the default):
     /// any mint the node takes, and the user picks one when allowing it in Cashu Wallet.
     pub mint: String,
@@ -42,6 +45,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             node: "http://fm633miel2afheanqq4uxyilpw2gbwend5uyehhko7i63rvpywllryad.onion".into(),
+            alternates: vec!["https://routstr.cypherpunk.today".into()],
             mint: String::new(),
             unit: "sat".into(),
             max_per_request: 200,
@@ -235,6 +239,8 @@ pub struct Engine<D: Deps> {
     offer: Mutex<Option<(Offer, u64)>>,
     /// The grant as the wallet last showed it (read on a worker; describe() must not wait).
     pub grant_seen: Mutex<Value>,
+    /// The address that last answered (tried first).
+    active: Mutex<String>,
 }
 
 const OFFER_MS: u64 = 600_000;
@@ -258,7 +264,8 @@ impl<D: Deps> Engine<D> {
             Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))?,
             Err(_) => State::default(),
         };
-        let e = Engine { deps, cfg, file, st: Mutex::new(st), offer: Mutex::new(None), grant_seen: Mutex::new(Value::Null) };
+        let active = Mutex::new(cfg.node.clone());
+        let e = Engine { deps, cfg, file, st: Mutex::new(st), offer: Mutex::new(None), grant_seen: Mutex::new(Value::Null), active };
         e.save()?;
         Ok(e)
     }
@@ -292,11 +299,42 @@ impl<D: Deps> Engine<D> {
     }
 
     fn node(&self) -> Result<String, String> {
-        check_node(&self.cfg.node)
+        check_node(&self.active.lock().unwrap())
     }
 
+    /// The node's addresses to try, the one that last answered first.
+    fn nodes(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        let active = self.active.lock().unwrap().clone();
+        for u in std::iter::once(&active).chain(std::iter::once(&self.cfg.node)).chain(self.cfg.alternates.iter()) {
+            if let Ok(u) = check_node(u) {
+                if !out.contains(&u) {
+                    out.push(u);
+                }
+            }
+        }
+        out
+    }
+
+    fn answered_at(&self, url: &str) {
+        let mut a = self.active.lock().unwrap();
+        if *a != url {
+            eprintln!("[routstr] the node answers at {url} now");
+            *a = url.to_string();
+        }
+    }
+
+    /// GET from the first address that answers at all.
     fn get(&self, path: &str, limit: usize) -> Result<Value, String> {
-        let a = self.deps.http("GET", &format!("{}{path}", self.node()?), &[], &[], "node")?;
+        let mut last = Err("the node has no usable address".to_string());
+        for n in self.nodes() {
+            last = self.deps.http("GET", &format!("{n}{path}"), &[], &[], "node");
+            if last.is_ok() {
+                self.answered_at(&n);
+                break;
+            }
+        }
+        let a = last?;
         if a.status != 200 {
             return Err(format!("{path} answered {}", a.status));
         }
@@ -436,17 +474,23 @@ impl<D: Deps> Engine<D> {
             getrandom::fill(&mut b).map_err(|e| e.to_string())?;
             format!("chat-{}", hex::encode(b))
         };
+        // Each of the node's addresses twice; the request then goes where the node answered.
         let mut reached = Err(String::new());
-        for _ in 0..3 {
-            if cancelled() {
-                return Err("cancelled".into());
-            }
-            reached = self.deps.http("GET", &format!("{}/v1/info", self.node()?), &[], &[], &iso).and_then(|a| if a.status == 200 { Ok(()) } else { Err(format!("HTTP {}", a.status)) });
-            if reached.is_ok() {
-                break;
+        let mut node = String::new();
+        'tries: for n in self.nodes() {
+            for _ in 0..2 {
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
+                reached = self.deps.http("GET", &format!("{n}/v1/info"), &[], &[], &iso).and_then(|a| if a.status == 200 { Ok(()) } else { Err(format!("HTTP {}", a.status)) });
+                if reached.is_ok() {
+                    node = n.clone();
+                    break 'tries;
+                }
             }
         }
-        reached.map_err(|e| format!("the node can't be reached right now (nothing was paid): {e}"))?;
+        reached.map_err(|e| format!("the node can't be reached over Tor right now, at any of its addresses (nothing was paid; try again in a minute): {e}"))?;
+        self.answered_at(&node);
         // Once more if the node asks for a larger prepayment than guessed (it says how much).
         for attempt in 0..2 {
             if need > self.cfg.max_per_request {
@@ -463,7 +507,7 @@ impl<D: Deps> Engine<D> {
                 return Err("cancelled".into());
             }
             let headers = vec![("content-type".to_string(), "application/json".to_string()), ("x-cashu".to_string(), token.clone())];
-            let answer = match self.deps.http("POST", &format!("{}/v1/chat/completions", self.node()?), &headers, &bytes, &iso) {
+            let answer = match self.deps.http("POST", &format!("{node}/v1/chat/completions"), &headers, &bytes, &iso) {
                 Ok(a) if a.body.len() > MAX_ANSWER_BYTES => {
                     self.recover(&token);
                     return Err("the node's answer is too large".into());
@@ -578,7 +622,14 @@ impl<D: Deps> Engine<D> {
     /// (RIP-01 refund by the paying token); a node that never saw it gives the coins back to us.
     /// `Some(amount back)` when done, `None` when still to retry.
     pub fn recover(&self, token: &str) -> Option<u64> {
-        let got = self.node().and_then(|n| self.deps.http("POST", &format!("{n}/v1/balance/refund"), &[("x-cashu".into(), token.into())], &[], "recover"));
+        // any address of the node will do: it is the same node, holding the same refunds
+        let mut got = Err("the node has no usable address".to_string());
+        for n in self.nodes() {
+            got = self.deps.http("POST", &format!("{n}/v1/balance/refund"), &[("x-cashu".into(), token.into())], &[], "recover");
+            if got.is_ok() {
+                break;
+            }
+        }
         if let Ok(a) = &got {
             if a.body.len() <= MAX_INFO_BYTES {
                 let v = a.json();
@@ -905,7 +956,43 @@ mod tests {
         e.st.lock().unwrap().grant = Some("G".into());
         let err = e.chat(&req()).unwrap_err();
         assert!(err.contains("nothing was paid"), "{err}");
-        assert_eq!(e.deps.0.lock().unwrap().len(), 3);
+        assert_eq!(e.deps.0.lock().unwrap().len(), 4, "twice at each of the node's two addresses");
+    }
+
+    #[test]
+    fn an_unreachable_onion_falls_back_to_the_nodes_other_address() {
+        struct Half(M<Vec<String>>);
+        impl Deps for Half {
+            fn http(&self, m: &str, url: &str, _h: &[(String, String)], _b: &[u8], _i: &str) -> Result<Answer, String> {
+                self.0.lock().unwrap().push(format!("{m} {url}"));
+                if url.contains(".onion") {
+                    return Err("Failed to obtain hidden service circuit".into());
+                }
+                let body = if url.ends_with("/v1/info") { r#"{"mints":["https://mint.minibits.cash/Bitcoin"]}"#.to_string() } else if url.ends_with("/v1/models") { MODELS.to_string() } else {
+                    json!({ "choices": [{ "message": { "role": "assistant", "content": "Prague" } }], "usage": { "prompt_tokens": 5, "completion_tokens": 1 } }).to_string()
+                };
+                let headers = if url.ends_with("/chat/completions") { vec![("x-cashu".to_string(), "CHANGE".to_string())] } else { vec![] };
+                Ok(Answer { status: 200, headers, body: body.into_bytes() })
+            }
+            fn wallet(&self, method: &str, args: &[Value]) -> Result<Value, String> {
+                match method {
+                    "spend" => Ok(json!({ "token": "TOKEN", "amount": args[1].as_u64().unwrap() })),
+                    "settle" => Ok(json!({ "amount": 1 })),
+                    _ => Err(format!("unexpected {method}")),
+                }
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let cfg = Config { node: "http://abc.onion".into(), alternates: vec!["https://node.example.org".into()], ..Config::default() };
+        let e = Engine::open(Half(M::new(vec![])), cfg, d.path().join("s.json")).unwrap();
+        e.st.lock().unwrap().grant = Some("G".into());
+        let r = e.chat(&req()).unwrap();
+        assert_eq!(r["response"]["choices"][0]["message"]["content"], "Prague");
+        let log = e.deps.0.lock().unwrap().clone();
+        assert!(log.iter().any(|l| l == "POST https://node.example.org/v1/chat/completions"), "{log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("POST http://abc.onion")), "{log:?}");
+        // the address that answered is tried first next time
+        assert_eq!(e.node().unwrap(), "https://node.example.org");
     }
 
     #[test]
