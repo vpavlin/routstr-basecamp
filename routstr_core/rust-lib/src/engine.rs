@@ -111,8 +111,10 @@ pub const MAX_MODELS_BYTES: usize = 4 << 20;
 pub const MAX_ANSWER_BYTES: usize = 16 << 20;
 /// The node's price may move with the BTC rate between the model list and the answer.
 pub const TOLERANCE: u64 = 1;
+/// The most a listed price may be, in sats per token or per request.
+pub const MAX_PRICE: f64 = 1_000_000.0;
 /// A payment left open this long is given up (the node keeps refunds for a while, not forever).
-pub const GIVE_UP_MS: u64 = 86_400_000;
+pub const GIVE_UP_MS: u64 = 30 * 86_400_000;
 pub const MAX_NODES: usize = 32;
 /// How many nodes one answer may try.
 pub const TRIES_PER_ANSWER: usize = 3;
@@ -152,9 +154,13 @@ pub fn check_node(url: &str) -> Result<String, String> {
         _ => return Err("the node must be https, or plain http at an onion address".into()),
     }
     let last = host.rsplit('.').next().unwrap_or("");
-    let numeric = host.split('.').all(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit()));
-    let local = ["localhost", "local", "internal", "lan", "home", "arpa", "test", "invalid", "example"].contains(&last) || !host.contains('.');
-    if numeric || local || host.ends_with(".nip.io") || host.ends_with(".sslip.io") {
+    // An address in any notation (decimal, hex 0x7f, octal) is not a name. Names are resolved by
+    // the Tor exit, never locally (that would tell the local network which nodes we use), so the
+    // well-known names that resolve to loopback are refused by name too.
+    let numeric = host.split('.').all(|l| !l.is_empty() && (l.bytes().all(|c| c.is_ascii_digit()) || (l.starts_with("0x") && l[2..].bytes().all(|c| c.is_ascii_hexdigit()))));
+    let local = ["localhost", "local", "internal", "lan", "home", "arpa", "test", "invalid", "example", "localdomain", "intranet", "corp", "private"].contains(&last) || !host.contains('.');
+    let to_loopback = ["nip.io", "sslip.io", "xip.io", "localtest.me", "lvh.me", "vcap.me", "lacolhost.com", "local.gd"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}")));
+    if numeric || local || to_loopback {
         return Err("the node must be a public host".into());
     }
     Ok(url.to_string())
@@ -170,7 +176,8 @@ pub struct Price {
 
 impl Price {
     fn from(v: &Value) -> Option<Price> {
-        let f = |k: &str| v[k].as_f64().filter(|x| x.is_finite() && *x >= 0.0);
+        // A price no sane node asks (over MAX_PRICE sats a token or a request) is refused.
+        let f = |k: &str| v[k].as_f64().filter(|x| x.is_finite() && *x >= 0.0 && *x <= MAX_PRICE);
         Some(Price { prompt: f("prompt")?, completion: f("completion")?, request: f("request").unwrap_or(0.0) })
     }
 
@@ -189,7 +196,7 @@ pub fn prompt_tokens(body: &Value) -> u64 {
 /// excess comes back as change.
 pub fn prepay(p: Price, body: &Value) -> u64 {
     let worst = p.cost(prompt_tokens(body), body["max_tokens"].as_u64().unwrap_or(MAX_TOKENS));
-    worst + worst / 10 + 1
+    worst.saturating_add(worst / 10).saturating_add(1)
 }
 
 /// The request as it leaves: an OpenAI chat request with text messages, without fields that
@@ -315,6 +322,8 @@ pub struct Engine<D: Deps> {
     pub grant_seen: Mutex<Value>,
     /// Per node, the address that last answered (tried first).
     active: Mutex<Vec<String>>,
+    /// One save at a time (they share the .tmp file).
+    saving: Mutex<()>,
 }
 
 fn norm_mint(u: &str) -> String {
@@ -332,19 +341,39 @@ fn chat_model(m: &Value) -> bool {
 
 impl<D: Deps> Engine<D> {
     pub fn open(deps: D, cfg: Config, file: std::path::PathBuf) -> Result<Self, String> {
-        let st: State = match std::fs::read(&file) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))?,
-            Err(_) => State::default(),
+        // A file that can't be read is an error, not a fresh start: it records which node holds
+        // which payment. A crash between write and rename leaves a complete .tmp: use it.
+        let tmp = file.with_extension("tmp");
+        let read = |f: &std::path::Path| std::fs::read(f).map(Some).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(None) } else { Err(format!("{}: {e}", f.display())) });
+        let from_tmp = read(&tmp)?.and_then(|b| serde_json::from_slice::<State>(&b).ok());
+        let st: State = match read(&file)?.map(|b| serde_json::from_slice::<State>(&b)) {
+            Some(Ok(st)) => st,
+            // A damaged file must not stop the module: keep it aside for inspection (the wallet
+            // still holds every open payment), and go on from the .tmp if that one is whole.
+            Some(Err(e)) => {
+                let aside = file.with_extension(format!("damaged-{}", now_ms()));
+                eprintln!("[routstr] {}: {e}; kept as {}", file.display(), aside.display());
+                std::fs::rename(&file, &aside).map_err(|e| e.to_string())?;
+                from_tmp.unwrap_or_default()
+            }
+            None => from_tmp.unwrap_or_default(),
         };
+        // Prices are per sat; a msat grant would pay a thousand times too little.
+        let mut cfg = cfg;
+        if cfg.unit != "sat" {
+            eprintln!("[routstr] unit {:?} isn't supported, using sat", cfg.unit);
+            cfg.unit = "sat".into();
+        }
         let nodes = cfg.node_list();
         let active = Mutex::new(nodes.iter().map(|n| n.urls[0].clone()).collect());
         let seen = Mutex::new(vec![Seen::default(); nodes.len()]);
-        let e = Engine { deps, cfg, nodes, file, st: Mutex::new(st), seen, grant_seen: Mutex::new(Value::Null), active };
+        let e = Engine { deps, cfg, nodes, file, st: Mutex::new(st), seen, grant_seen: Mutex::new(Value::Null), active, saving: Mutex::new(()) };
         e.save()?;
         Ok(e)
     }
 
     pub fn save(&self) -> Result<(), String> {
+        let _one = self.saving.lock().unwrap();
         let s = self.st.lock().unwrap().clone();
         let tmp = self.file.with_extension("tmp");
         {
@@ -358,8 +387,16 @@ impl<D: Deps> Engine<D> {
             }
             let mut f = o.open(&tmp).map_err(|e| e.to_string())?;
             f.write_all(&serde_json::to_vec(&s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
         }
-        std::fs::rename(&tmp, &self.file).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, &self.file).map_err(|e| e.to_string())?;
+        // the rename itself is durable only once the directory is
+        if let Some(dir) = self.file.parent() {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
     }
 
     fn fail(&self, what: String) {
@@ -375,7 +412,7 @@ impl<D: Deps> Engine<D> {
     /// How a node is called in messages: its own name for itself, else ours, else its address.
     fn label(&self, i: usize) -> String {
         let own = self.seen.lock().unwrap()[i].offer.as_ref().map(|(o, _)| o.name.clone()).unwrap_or_default();
-        [own, self.nodes[i].name.clone()].into_iter().find(|n| !n.is_empty()).unwrap_or_else(|| self.nodes[i].urls[0].clone())
+        [self.nodes[i].name.clone(), own].into_iter().find(|n| !n.is_empty()).unwrap_or_else(|| self.nodes[i].urls[0].clone())
     }
 
     /// A node's addresses to try, the one that last answered first.
@@ -535,7 +572,9 @@ impl<D: Deps> Engine<D> {
         self.fetch_due(false);
         let all = self.offers("");
         if all.is_empty() {
-            let why: Vec<String> = (0..self.nodes.len()).filter_map(|i| self.seen.lock().unwrap()[i].failed.clone().map(|(_, e)| format!("{}: {e}", self.label(i)))).take(3).collect();
+            // copy the reasons out first: label() takes the same lock
+            let failed: Vec<(usize, String)> = self.seen.lock().unwrap().iter().enumerate().filter_map(|(i, s)| s.failed.clone().map(|(_, e)| (i, e))).take(3).collect();
+            let why: Vec<String> = failed.into_iter().map(|(i, e)| format!("{}: {e}", self.label(i))).collect();
             let any = self.seen.lock().unwrap().iter().any(|s| s.offer.is_some());
             self.fail(if any { format!("none of the Routstr nodes takes coins from {}", self.cfg.mint) } else { format!("no Routstr node answered yet ({})", why.join("; ")) });
             return false;
@@ -575,8 +614,10 @@ impl<D: Deps> Engine<D> {
                 let age = now_ms().saturating_sub(p["at"].as_u64().unwrap_or(0));
                 if let Some(t) = p["token"].as_str().filter(|t| !self.st.lock().unwrap().unsettled.contains_key(*t)) {
                     if age > GIVE_UP_MS {
-                        self.fail("gave up on a payment the node never settled".into());
-                        self.collect(t, "");
+                        // The node never settled it: take back whatever the mint still has unspent.
+                        if self.take_back(t).is_none() {
+                            self.fail("a payment the node never settled can't be taken back yet".into());
+                        }
                     } else if age > 600_000 {
                         self.recover(t);
                     }
@@ -680,6 +721,12 @@ impl<D: Deps> Engine<D> {
             self.note(|s| {
                 s.paid_to.insert(token.clone(), self.nodes[i].urls[0].clone());
             });
+            // The wallet's coins may add up to more than asked; never hand a node more than the
+            // limit per request.
+            if value > self.cfg.max_per_request {
+                self.take_back(&token);
+                return Err(stop(&format!("the wallet could only pay with {value} {} at once, over the limit per request ({}); try again after a top-up or a move", self.cfg.unit, self.cfg.max_per_request)));
+            }
             if cancelled() {
                 let _ = self.deps.wallet("reclaim", &[json!(token)]);
                 self.note(|s| {
@@ -709,9 +756,18 @@ impl<D: Deps> Engine<D> {
             // Not enough: the node refused before taking the coins. Take them back, pay what it asked.
             if answer.status == 402 && answer.header("x-cashu").is_none() && attempt == 0 {
                 if let Some(msat) = detail["amount_required_msat"].as_u64().or(detail["error"]["details"]["required_msats"].as_u64()) {
-                    if self.recover(&token).is_some() {
-                        need = msat.div_ceil(1000) + 1;
-                        continue;
+                    // Only when every coin came back: a node that kept some (or all) of the first
+                    // payment and still asks for more is not paid again.
+                    match self.recover(&token) {
+                        Some(back) if back == value => {
+                            need = msat.div_ceil(1000).saturating_add(1);
+                            continue;
+                        }
+                        Some(back) => {
+                            self.note(|s| s.spent += value.saturating_sub(back));
+                            return Err(stop(&format!("the node {} kept {} {} and asked for more; not paying again", self.label(i), value.saturating_sub(back), self.cfg.unit)));
+                        }
+                        None => return Err(stop(&format!("the node {} asked for more; your payment is being returned", self.label(i)))),
                     }
                 }
             }
@@ -752,7 +808,7 @@ impl<D: Deps> Engine<D> {
             let u = &v["usage"];
             let fair = price.cost(u["prompt_tokens"].as_u64().unwrap_or(0), u["completion_tokens"].as_u64().unwrap_or(0));
             // The counts are the node's own word; a node that inflates them isn't caught here.
-            let over = if pending { 0 } else { cost.saturating_sub(fair + TOLERANCE) };
+            let over = if pending { 0 } else { cost.saturating_sub(fair.saturating_add(TOLERANCE)) };
             self.note(|s| {
                 s.requests += 1;
                 if pending {
@@ -813,7 +869,7 @@ impl<D: Deps> Engine<D> {
             if let Some((value, fair)) = s.owed.remove(token) {
                 let cost = value.saturating_sub(back);
                 s.spent += cost;
-                s.overcharged += cost.saturating_sub(fair + TOLERANCE);
+                s.overcharged += cost.saturating_sub(fair.saturating_add(TOLERANCE));
             }
         });
     }
@@ -850,32 +906,52 @@ impl<D: Deps> Engine<D> {
                 let kind = v["detail"]["error"]["type"].as_str().unwrap_or("");
                 match a.status {
                     200 => {
-                        let c = a.header("x-cashu").map(str::to_string).or(v["token"].as_str().map(str::to_string)).unwrap_or_default();
-                        return self.collect(token, &c);
+                        let c = a.header("x-cashu").or(v["token"].as_str()).filter(|c| !c.trim().is_empty()).map(str::to_string);
+                        // No change in the answer: the node's word alone doesn't write the token off;
+                        // the mint decides (an unspent token comes back, a spent one is closed).
+                        return match c {
+                            Some(c) => self.collect(token, &c),
+                            None => self.take_back(token),
+                        };
                     }
-                    // Charged in full: nothing comes back.
-                    409 if kind == "token_already_spent" => return self.collect(token, ""),
+                    // Charged in full, or the node lost the change: whatever the mint still has
+                    // unspent comes back.
                     409 => {
-                        self.fail(format!("the node lost the change: {}", v["detail"]["error"]["message"].as_str().unwrap_or("refund failed")));
-                        return self.collect(token, "");
+                        if kind != "token_already_spent" {
+                            self.fail(format!("the node lost the change: {}", v["detail"]["error"]["message"].as_str().unwrap_or("refund failed")));
+                        }
+                        return self.take_back(token);
                     }
                     // Being settled at the node: ask again later.
                     425 => return None,
+                    // The node never saw this payment: the coins are ours to take back.
+                    404 => return self.take_back(token),
                     _ => {}
                 }
             }
         }
-        // The node doesn't know the payment (404), or couldn't be asked: take the coins back. If
-        // the node did take them, this fails and the refund is asked for again later.
+        // The node couldn't be asked, or answered something else: ask again later. Taking the
+        // coins back now would close the payment if the node already redeemed them, and the
+        // node keeps the change for months.
+        if let Err(e) = got {
+            self.fail(format!("the refund can't be asked for yet: {e}"));
+        }
+        None
+    }
+
+    /// Asks the wallet to swap the paying token back. The mint decides: unspent coins return,
+    /// spent ones close the payment with nothing back. `None` while the mint can't be asked.
+    fn take_back(&self, token: &str) -> Option<u64> {
         match self.deps.wallet("reclaim", &[json!(token)]) {
             Ok(v) => {
                 let back = v["amount"].as_u64().unwrap_or(0);
-                self.note(|s| {
-                    s.paid_to.remove(token);
-                });
+                self.landed(token, back);
                 Some(back)
             }
-            Err(e) if e.contains("no such pending token") => Some(0),
+            Err(e) if e.contains("no such pending token") => {
+                self.landed(token, 0);
+                Some(0)
+            }
             Err(e) => {
                 self.fail(format!("coins not recovered yet: {e}"));
                 None
@@ -961,7 +1037,7 @@ mod tests {
         assert!(check_node("https://routstr.example.org").is_ok());
         assert!(check_node("http://abc.onion").is_ok());
         assert!(check_node("https://node.example.net:8443/").is_ok());
-        for bad in ["http://routstr.example.org", "http://127.0.0.1:8000", "https://127.0.0.1", "https://localhost", "http://169.254.169.254.nip.io", "https://redis:6398", "http://kubernetes.default.svc:443", "https://[::1]", "https://a@b.com", "ftp://x.onion", "https://svc.internal"] {
+        for bad in ["http://routstr.example.org", "http://127.0.0.1:8000", "https://127.0.0.1", "https://localhost", "http://169.254.169.254.nip.io", "https://redis:6398", "http://kubernetes.default.svc:443", "https://[::1]", "https://a@b.com", "ftp://x.onion", "https://svc.internal", "https://localtest.me", "https://a.lvh.me", "https://0x7f.0.0.1", "https://vcap.me:443"] {
             assert!(check_node(bad).is_err(), "{bad}");
         }
     }
@@ -1010,16 +1086,24 @@ mod tests {
         /// Answer 402 asking for this many msat to the first payment.
         want_msat: Option<u64>,
         mints: &'static str,
+        /// What the mint gives back on a reclaim: None = the whole token (the node never spent it).
+        kept_back: Option<u64>,
+        /// The node can't be reached at all / only its refund endpoint can't.
+        down: bool,
+        refund_down: bool,
     }
 
     fn fake() -> Fake {
-        Fake { log: M::new(vec![]), change: Some("CHANGE".into()), status: 200, lose_answer: false, usage: (10, 20), refund: (404, None), settle_fails: M::new(false), want_msat: None, mints: r#"["https://mint.minibits.cash/Bitcoin"]"# }
+        Fake { log: M::new(vec![]), change: Some("CHANGE".into()), status: 200, lose_answer: false, usage: (10, 20), refund: (404, None), settle_fails: M::new(false), want_msat: None, mints: r#"["https://mint.minibits.cash/Bitcoin"]"#, kept_back: None, down: false, refund_down: false }
     }
 
     impl Deps for Fake {
         fn http(&self, method: &str, url: &str, headers: &[(String, String)], _body: &[u8], _iso: &str) -> Result<Answer, String> {
             let paid = headers.iter().find(|(k, _)| k == "x-cashu").map(|(_, v)| v.clone()).unwrap_or_default();
             self.log.lock().unwrap().push(format!("{method} {url} {paid}"));
+            if self.down || (self.refund_down && url.ends_with("/v1/balance/refund")) {
+                return Err("circuit failed".into());
+            }
             if url.ends_with("/v1/info") {
                 return Ok(Answer { status: 200, headers: vec![], body: format!(r#"{{"name":"Test node","mints":{}}}"#, self.mints).into_bytes() });
             }
@@ -1058,7 +1142,13 @@ mod tests {
                 "settle" if *self.settle_fails.lock().unwrap() => Err("the mint is unreachable".into()),
                 "settle" if args[1] == "" => Ok(json!({ "amount": 0 })),
                 "settle" => Ok(json!({ "amount": 3 })),
-                "reclaim" => Ok(json!({ "amount": 5 })),
+                "reclaim" => {
+                    // TOKENn is the n-th spend, worth what was asked + 1
+                    let k: usize = args[0].as_str().unwrap_or("").trim_start_matches("TOKEN").parse().unwrap_or(0);
+                    let spends: Vec<u64> = log.iter().filter_map(|l| l.strip_prefix("wallet spend ")).filter_map(|a| a.parse().ok()).collect();
+                    let value = spends.get(k.wrapping_sub(1)).map_or(5, |a| a + 1);
+                    Ok(json!({ "amount": self.kept_back.unwrap_or(value) }))
+                }
                 _ => Err(format!("unexpected {method}")),
             }
         }
@@ -1148,11 +1238,70 @@ mod tests {
 
     #[test]
     fn charged_in_full_settles_with_nothing_back() {
-        let (e, _d) = engine(Fake { change: None, refund: (409, None), ..fake() });
+        // the node says it took everything, and the mint agrees (nothing unspent comes back)
+        let (e, _d) = engine(Fake { change: None, refund: (409, None), kept_back: Some(0), ..fake() });
         let r = e.chat(&req()).unwrap();
         assert_eq!(r["changePending"], false);
-        assert!(log(&e).iter().any(|x| x == "wallet settle \"\""));
+        let l = log(&e);
+        assert!(l.iter().any(|x| x.starts_with("wallet reclaim")), "{l:?}");
+        assert!(!l.iter().any(|x| x == "wallet settle \"\""), "{l:?}");
         assert!(r["overcharged"].as_u64().unwrap() > 0 || r["cost"].as_u64().unwrap() <= 2);
+    }
+
+    #[test]
+    fn a_node_claiming_it_charged_in_full_does_not_burn_unspent_coins() {
+        // RS-1: a 409 or an empty 200 from the node is not the mint's word; unspent coins come back
+        for refund in [(409, None), (200, None)] {
+            let (e, _d) = engine(Fake { change: None, refund, ..fake() });
+            let r = e.chat(&req()).unwrap();
+            let l = log(&e);
+            assert!(l.iter().any(|x| x.starts_with("wallet reclaim")), "{l:?}");
+            assert!(!l.iter().any(|x| x == "wallet settle \"\""), "{l:?}");
+            assert_eq!(r["cost"], 0, "{r}");
+        }
+    }
+
+    #[test]
+    fn a_node_that_kept_the_first_payment_is_not_paid_again() {
+        // RS-2: 402 after taking (part of) the coins: no second payment
+        for kept in [0, 1] {
+            let (e, _d) = engine(Fake { want_msat: Some(7_500), kept_back: Some(kept), ..fake() });
+            let r = e.chat(&req());
+            assert!(r.is_err(), "kept {kept}: {r:?} {:?}", log(&e));
+            let l = log(&e);
+            assert_eq!(l.iter().filter(|x| x.starts_with("wallet spend")).count(), 1, "{l:?}");
+        }
+    }
+
+    #[test]
+    fn an_unreachable_refund_keeps_the_payment_open() {
+        // R1: no answer from the refund endpoint is not "the node never saw it"
+        let (e, _d) = engine(Fake { lose_answer: true, refund_down: true, ..fake() });
+        assert!(e.chat(&req()).is_err());
+        let l = log(&e);
+        assert!(!l.iter().any(|x| x.starts_with("wallet reclaim")), "{l:?}");
+        assert!(e.st.lock().unwrap().paid_to.contains_key("TOKEN1"));
+    }
+
+    #[test]
+    fn refresh_with_no_node_answering_does_not_hang() {
+        // R3: used to deadlock on the seen lock
+        let (e, _d) = engine(Fake { down: true, ..fake() });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let r = e.refresh();
+                tx.send(r).unwrap();
+            });
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(false));
+        });
+    }
+
+    #[test]
+    fn an_absurd_price_is_refused_and_prepay_never_wraps() {
+        assert!(Price::from(&json!({ "prompt": 1e300, "completion": 1.0 })).is_none());
+        let p = Price { prompt: 1e18, completion: 1e18, request: 0.0 };
+        assert_eq!(prepay(p, &outgoing(&req(), 1024).unwrap()), u64::MAX);
     }
 
     #[test]
