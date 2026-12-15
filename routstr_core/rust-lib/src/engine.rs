@@ -929,19 +929,23 @@ impl<D: Deps> Engine<D> {
         if offers.is_empty() {
             return Err(if self.offers("").is_empty() { "no Routstr node has answered yet".into() } else { "no Routstr node that answers takes coins from your mint".into() });
         }
-        let mut best: BTreeMap<String, (String, Price)> = BTreeMap::new();
-        for (_, o) in &offers {
+        // Per model: the nodes offering it, cheapest first (where an answer goes first).
+        let mut by: BTreeMap<String, Vec<(f64, String, Price, String)>> = BTreeMap::new();
+        for (i, o) in &offers {
+            let label = self.label(*i);
             for (id, (name, p)) in &o.models {
-                let cheaper = best.get(id).is_none_or(|(_, b)| p.prompt + p.completion < b.prompt + b.completion);
-                if cheaper {
-                    best.insert(id.clone(), (name.clone(), *p));
-                }
+                by.entry(id.clone()).or_default().push((p.prompt + p.completion, name.clone(), *p, label.clone()));
             }
         }
         let round = |x: f64| (x * 1e6 * 100.0).round() / 100.0;
         Ok(Value::Array(
-            best.iter()
-                .map(|(id, (name, p))| json!({ "id": id, "name": name, "privacy": "standard", "tools": false, "jsonSchema": false, "price": { "in": round(p.prompt), "out": round(p.completion), "per": 1_000_000, "request": p.request }, "unit": self.cfg.unit }))
+            by.into_iter()
+                .map(|(id, mut v)| {
+                    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let (_, name, p, _) = v[0].clone();
+                    let via: Vec<String> = v.into_iter().map(|x| x.3).collect();
+                    json!({ "id": id, "name": name, "privacy": "standard", "tools": false, "jsonSchema": false, "price": { "in": round(p.prompt), "out": round(p.completion), "per": 1_000_000, "request": p.request }, "unit": self.cfg.unit, "via": via })
+                })
                 .collect(),
         ))
     }
@@ -1412,6 +1416,7 @@ mod tests {
         e.fetch_due(false);
         let ids: Vec<String> = e.models().unwrap().as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
         assert_eq!(ids, vec!["m", "only-a"], "B doesn't take cashu.cz");
+        assert_eq!(e.models().unwrap()[0]["via"], json!(["A"]));
         let err = e.chat(&json!({ "model": "only-b", "messages": [{ "role": "user", "content": "x" }] })).unwrap_err();
         assert!(err.contains("don't take coins from your mint") && err.contains("B"), "{err}");
         assert!(!e.deps.log.lock().unwrap().iter().any(|l| l.starts_with("wallet spend")));
@@ -1419,6 +1424,16 @@ mod tests {
         assert_eq!(Engine::<Two>::mint_choices(&e.offers("")), vec!["https://cashu.cz", "https://mint.minibits.cash/Bitcoin"]);
         let d = e.describe();
         assert_eq!(d["name"], "Routstr (A)");
+    }
+
+    #[test]
+    fn each_model_names_its_nodes_cheapest_first() {
+        let (e, _d) = two("nothing", r#"["https://cashu.cz"]"#);
+        e.fetch_due(false);
+        let ms = e.models().unwrap();
+        let m = ms.as_array().unwrap().iter().find(|m| m["id"] == "m").unwrap();
+        assert_eq!(m["via"], json!(["A", "B"]), "{m}");
+        assert_eq!(m["price"]["in"], 100.0, "the cheapest node's price");
     }
 
     #[test]
