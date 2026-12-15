@@ -10,13 +10,20 @@
         ]
       },
       "locked": {
-        "narHash": "sha256-GZouXtcyQMAYG9/e+qVKzK/KlSkdT8OmroU+Kb8w9wg=",
-        "path": "/home/vpavlin/logos-cashu-wallet/cashu_wallet_module",
-        "type": "path"
+        "dir": "cashu_wallet_module",
+        "lastModified": 1797328022,
+        "narHash": "sha256-KZB/2CpdiHnKtdWb+OSF8cyy9l7sA/ZfGd/H4LXSjJ0=",
+        "owner": "vpavlin",
+        "repo": "cashu-wallet-basecamp",
+        "rev": "bf2f0b0f51baae99e5ab89ab62e5150ab8310619",
+        "type": "github"
       },
       "original": {
-        "path": "/home/vpavlin/logos-cashu-wallet/cashu_wallet_module",
-        "type": "path"
+        "dir": "cashu_wallet_module",
+        "owner": "vpavlin",
+        "repo": "cashu-wallet-basecamp",
+        "rev": "bf2f0b0f51baae99e5ab89ab62e5150ab8310619",
+        "type": "github"
       }
     },
     "logos-cpp-sdk": {
