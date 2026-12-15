@@ -9,7 +9,7 @@
       inputs.logos-module-builder.follows = "logos-module-builder";
     };
     cashu_wallet_module = {
-      url = "github:vpavlin/cashu-wallet-basecamp/bf2f0b0f51baae99e5ab89ab62e5150ab8310619?dir=cashu_wallet_module";
+      url = "github:vpavlin/cashu-wallet-basecamp/134debcb1d1c62a51b990e8a88a51c77aa07a1dc?dir=cashu_wallet_module";
       inputs.logos-module-builder.follows = "logos-module-builder";
       inputs.tor_module.follows = "tor_module";
     };

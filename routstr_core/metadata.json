@@ -1,7 +1,7 @@
 {
   "name": "routstr_core",
   "display_name": "Routstr",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "type": "core",
   "interface": "cdylib",
   "concurrency": "single",
@@ -11,7 +11,7 @@
   "main": "routstr_core_plugin",
   "dependencies": [
     { "name": "tor_module", "version": "~0.2.0" },
-    { "name": "cashu_wallet_module", "version": "~0.1.0" }
+    { "name": "cashu_wallet_module", "version": "~0.2.7" }
   ],
   "include": [],
   "capabilities": [],

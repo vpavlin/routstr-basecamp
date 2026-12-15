@@ -28,7 +28,7 @@ pub trait RoutstrCoreModule: Send + Sync + 'static {
     fn describe(&self) -> String;
     /// `{ ok, models: [{ id, name, privacy, price, unit }] }`.
     fn models(&self) -> String;
-    /// Starts an OpenAI-style chat request (text messages; no tools; whole answers). `{ ok, job }`.
+    /// Starts an OpenAI-style chat request (text messages and tool calls; whole answers). `{ ok, job }`.
     fn chat(&self, request: String) -> String;
     /// `{ ok, state: running }`, then `{ ok, state: done, result: { response, cost, fair,
     /// overcharged } }` or `{ ok, state: failed, error }`.

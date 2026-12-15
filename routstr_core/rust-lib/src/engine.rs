@@ -104,7 +104,7 @@ impl Config {
 }
 
 pub const MAX_TOKENS: u64 = 8192;
-pub const ROLES: [&str; 3] = ["system", "user", "assistant"];
+pub const ROLES: [&str; 5] = ["system", "user", "assistant", "tool", "function"];
 /// What the node may send back before it is parsed.
 pub const MAX_INFO_BYTES: usize = 1 << 20;
 pub const MAX_MODELS_BYTES: usize = 4 << 20;
@@ -192,9 +192,21 @@ impl Price {
     }
 }
 
-/// A generous guess of the prompt's tokens (a token is rarely under three characters).
+/// A generous guess of the prompt's tokens (a token is rarely under three characters). Everything
+/// the node reads counts: text, tool calls an assistant made, and the tool definitions.
 pub fn prompt_tokens(body: &Value) -> u64 {
-    body["messages"].as_array().map_or(0, |ms| ms.iter().map(|m| m["content"].as_str().map_or(0, |c| c.chars().count() as u64).div_ceil(3) + 8).sum::<u64>()) + 16
+    let chars = |v: &Value| -> u64 {
+        match v {
+            Value::Null => 0,
+            Value::String(s) => s.chars().count() as u64,
+            other => other.to_string().chars().count() as u64,
+        }
+    };
+    let msgs = body["messages"].as_array().map_or(0, |ms| {
+        ms.iter().map(|m| (chars(&m["content"]) + chars(&m["tool_calls"]) + chars(&m["function_call"]) + chars(&m["name"])).div_ceil(3) + 8).sum::<u64>()
+    });
+    let defs = ["tools", "functions", "tool_choice", "function_call", "response_format"].iter().map(|k| chars(&body[*k]).div_ceil(3)).sum::<u64>();
+    msgs + defs + 16
 }
 
 /// What to pay up front: the most the answer can cost, with room for the node's rounding. Any
@@ -204,17 +216,75 @@ pub fn prepay(p: Price, body: &Value) -> u64 {
     worst.saturating_add(worst / 10).saturating_add(1)
 }
 
-/// The request as it leaves: an OpenAI chat request with text messages, without fields that
+/// Tool definitions a request may carry (the AI Gateway allows 64 KB of them).
+pub const MAX_TOOLS: usize = 128;
+pub const MAX_TOOLS_BYTES: usize = 64 << 10;
+
+fn bounded(v: &Value, what: &str, max_items: usize) -> Result<Value, String> {
+    let a = v.as_array().ok_or(format!("{what} must be a list"))?;
+    if a.len() > max_items || v.to_string().len() > MAX_TOOLS_BYTES {
+        return Err(format!("{what}: at most {max_items} entries and 64 KB"));
+    }
+    if a.iter().any(|t| !t.is_object()) {
+        return Err(format!("{what} must be objects"));
+    }
+    Ok(v.clone())
+}
+
+/// One message as it leaves: its role and content, and for tool use the calls an assistant made
+/// or the call a tool message answers. Anything else (a user's `name`, app fields) stays home.
+fn message(m: &Value) -> Result<Value, String> {
+    let role = m["role"].as_str().filter(|r| ROLES.contains(r)).ok_or("messages must be system, user, assistant or tool")?;
+    let mut o = serde_json::Map::new();
+    o.insert("role".into(), role.into());
+    let calls = m.get("tool_calls").filter(|v| !v.is_null());
+    let fcall = m.get("function_call").filter(|v| !v.is_null());
+    match (&m["content"], role) {
+        (Value::String(_), _) => {
+            o.insert("content".into(), m["content"].clone());
+        }
+        // an assistant that only called tools has no text
+        (Value::Null, "assistant") if calls.is_some() || fcall.is_some() => {
+            o.insert("content".into(), Value::Null);
+        }
+        _ => return Err("messages need text content".into()),
+    }
+    match role {
+        "assistant" => {
+            if let Some(c) = calls {
+                let ok = c.as_array().is_some_and(|a| {
+                    !a.is_empty() && a.len() <= MAX_TOOLS && a.iter().all(|t| t["id"].is_string() && t["function"]["name"].is_string() && t["function"]["arguments"].is_string())
+                });
+                if !ok {
+                    return Err("tool_calls must be calls with an id, a function name and arguments".into());
+                }
+                o.insert("tool_calls".into(), Value::Array(c.as_array().unwrap().iter().map(|t| json!({ "id": t["id"], "type": "function", "function": { "name": t["function"]["name"], "arguments": t["function"]["arguments"] } })).collect()));
+            }
+            if let Some(f) = fcall {
+                if !(f["name"].is_string() && f["arguments"].is_string()) {
+                    return Err("function_call must have a name and arguments".into());
+                }
+                o.insert("function_call".into(), json!({ "name": f["name"], "arguments": f["arguments"] }));
+            }
+        }
+        "tool" => {
+            let id = m["tool_call_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 256).ok_or("a tool message needs the tool_call_id it answers")?;
+            o.insert("tool_call_id".into(), id.into());
+        }
+        "function" => {
+            let n = m["name"].as_str().filter(|s| !s.is_empty() && s.len() <= 256).ok_or("a function message needs the function's name")?;
+            o.insert("name".into(), n.into());
+        }
+        _ => {}
+    }
+    Ok(Value::Object(o))
+}
+
+/// The request as it leaves: an OpenAI chat request (text, and tool calling), without fields that
 /// identify the app or the user (`user`, metadata, ...). The node reads all of it.
 pub fn outgoing(input: &Value, default_max_tokens: u64) -> Result<Value, String> {
-    if input.get("tools").is_some_and(|t| !t.is_null() && t.as_array().is_none_or(|a| !a.is_empty())) || input.get("functions").is_some() {
-        return Err("tools are not supported by this connector yet".into());
-    }
     let model = input["model"].as_str().filter(|m| !m.is_empty() && m.len() <= 128 && m.bytes().all(|c| c.is_ascii_graphic())).ok_or("model is needed")?;
-    let msgs = input["messages"].as_array().ok_or("messages are needed")?;
-    if msgs.is_empty() || msgs.iter().any(|m| !m["content"].is_string() || !m["role"].as_str().is_some_and(|r| ROLES.contains(&r))) {
-        return Err("messages must be system, user or assistant, with text content".into());
-    }
+    let msgs = input["messages"].as_array().filter(|a| !a.is_empty()).ok_or("messages are needed")?;
     let mut out = serde_json::Map::new();
     out.insert("model".into(), model.into());
     for (k, max) in [("temperature", 2.0), ("top_p", 1.0)] {
@@ -238,7 +308,45 @@ pub fn outgoing(input: &Value, default_max_tokens: u64) -> Result<Value, String>
         }
         _ => return Err("stop must be a string or up to four strings".into()),
     }
-    out.insert("messages".into(), Value::Array(msgs.iter().map(|m| json!({ "role": m["role"], "content": m["content"] })).collect()));
+    out.insert("messages".into(), Value::Array(msgs.iter().map(message).collect::<Result<Vec<_>, _>>()?));
+    // tool calling: the definitions and how to use them go to the node as asked (an empty list is
+    // no tools at all)
+    for k in ["tools", "functions"] {
+        if let Some(v) = input.get(k).filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty())) {
+            out.insert(k.into(), bounded(v, k, MAX_TOOLS)?);
+        }
+    }
+    let has_tools = out.contains_key("tools") || out.contains_key("functions");
+    for (k, needs) in [("tool_choice", "tools"), ("function_call", "functions")] {
+        match input.get(k).filter(|v| !v.is_null()) {
+            None => {}
+            Some(v) if !out.contains_key(needs) => {
+                // "none"/"auto" without tools says nothing; anything else names a missing tool
+                if !matches!(v.as_str(), Some("none") | Some("auto")) {
+                    return Err(format!("{k} needs {needs}"));
+                }
+            }
+            Some(v @ Value::String(s)) if ["none", "auto", "required"].contains(&s.as_str()) => {
+                out.insert(k.into(), v.clone());
+            }
+            Some(v @ Value::Object(_)) if v.to_string().len() <= 1024 => {
+                out.insert(k.into(), v.clone());
+            }
+            _ => return Err(format!("{k} must be none, auto, required or one named tool")),
+        }
+    }
+    if let Some(v) = input.get("parallel_tool_calls").filter(|v| !v.is_null()) {
+        let b = v.as_bool().ok_or("parallel_tool_calls must be true or false")?;
+        if has_tools {
+            out.insert("parallel_tool_calls".into(), b.into());
+        }
+    }
+    if let Some(v) = input.get("response_format").filter(|v| !v.is_null()) {
+        if !v["type"].as_str().is_some_and(|t| ["text", "json_object", "json_schema"].contains(&t)) || v.to_string().len() > MAX_TOOLS_BYTES {
+            return Err("response_format must be text, json_object or json_schema (up to 64 KB)".into());
+        }
+        out.insert("response_format".into(), v.clone());
+    }
     let asked = match input.get("max_tokens").filter(|v| !v.is_null()).or(input.get("max_completion_tokens").filter(|v| !v.is_null())) {
         None => default_max_tokens,
         Some(v) => v.as_u64().ok_or("max_tokens must be a whole number")?,
@@ -247,6 +355,16 @@ pub fn outgoing(input: &Value, default_max_tokens: u64) -> Result<Value, String>
     out.insert("max_tokens".into(), asked.clamp(1, MAX_TOKENS).into());
     out.insert("stream".into(), false.into());
     Ok(Value::Object(out))
+}
+
+/// Whether a request asks for tool calls (a node must list them for the model).
+pub fn wants_tools(body: &Value) -> bool {
+    body.get("tools").is_some() || body.get("functions").is_some()
+}
+
+/// Whether a request asks for json_schema output.
+pub fn wants_schema(body: &Value) -> bool {
+    body["response_format"]["type"] == "json_schema"
 }
 
 /// One HTTP answer.
@@ -299,6 +417,21 @@ pub struct Offer {
     /// As the node wrote them (a mint URL's path is case-sensitive), for the wallet.
     pub mint_urls: Vec<String>,
     pub models: BTreeMap<String, (String, Price)>,
+    /// Per model, what it takes besides text: (tool calls, json_schema output).
+    pub caps: BTreeMap<String, (bool, bool)>,
+}
+
+/// What a listed model takes, from `supported_parameters` (OpenRouter's field, which Routstr nodes
+/// pass on). A node that doesn't say is taken to pass tools on (they are part of the OpenAI chat
+/// API every node speaks) but not to enforce a json_schema.
+pub fn model_caps(m: &Value) -> (bool, bool) {
+    match m["supported_parameters"].as_array() {
+        None => (true, false),
+        Some(a) => {
+            let has = |k: &str| a.iter().any(|x| x.as_str() == Some(k));
+            (has("tools"), has("structured_outputs") || has("response_format"))
+        }
+    }
 }
 
 /// What is known of one node: its offer (and when), and when it last failed, and why.
@@ -473,11 +606,13 @@ impl<D: Deps> Engine<D> {
             mints: vec![],
             mint_urls: info["mints"].as_array().map(|a| a.iter().filter_map(|m| m.as_str()).filter(|m| m.starts_with("https://") && m.len() <= 256).take(16).map(str::to_string).collect()).unwrap_or_default(),
             models: BTreeMap::new(),
+            caps: BTreeMap::new(),
         };
         for m in list["data"].as_array().or(list.as_array()).into_iter().flatten().filter(|m| chat_model(m)).take(2000) {
             if let (Some(id), Some(p)) = (m["id"].as_str().filter(|i| i.len() <= 128 && i.bytes().all(|c| c.is_ascii_graphic())), Price::from(&m["sats_pricing"])) {
                 let name: String = m["name"].as_str().unwrap_or(id).chars().take(96).collect();
                 o.models.insert(id.to_string(), (name, p));
+                o.caps.insert(id.to_string(), model_caps(m));
             }
         }
         o.mints = o.mint_urls.iter().map(|m| norm_mint(m)).collect();
@@ -672,9 +807,16 @@ impl<D: Deps> Engine<D> {
         let grant = self.st.lock().unwrap().grant.clone().ok_or("set up the wallet grant first (Cashu Wallet → Apps)")?;
         self.fetch_due(true);
         let mint = self.grant_mint();
+        let (tools, schema) = (wants_tools(&body), wants_schema(&body));
         let with_model: Vec<(usize, Offer)> = self.offers("").into_iter().filter(|(_, o)| o.models.contains_key(&model)).collect();
         if with_model.is_empty() {
             return Err(if self.offers("").is_empty() { "no Routstr node has answered yet; try again in a minute".to_string() } else { format!("no Routstr node offers {model} now; pick another model") });
+        }
+        // Only nodes whose model takes what is asked (tool calls, a json_schema).
+        let can = |o: &Offer| o.caps.get(&model).copied().unwrap_or((true, false));
+        let with_model: Vec<(usize, Offer)> = with_model.into_iter().filter(|(_, o)| (!tools || can(o).0) && (!schema || can(o).1)).collect();
+        if with_model.is_empty() {
+            return Err(format!("no Routstr node offers {model} with {} now; pick another model", if tools { "tool calls" } else { "json_schema output" }));
         }
         // Cheapest first; a node that failed in the last minutes after the others.
         let now = now_ms();
@@ -879,6 +1021,14 @@ impl<D: Deps> Engine<D> {
             s.unsettled.insert(token.to_string(), change.to_string());
         });
         match self.deps.wallet("settle", &[json!(token), json!(change)]) {
+            // Change whose coins were spent elsewhere (the node handed out change it had already
+            // given away): the wallet has closed the payment, so no later refund could be taken in.
+            // It is counted as spent, and the node as having overcharged.
+            Ok(v) if v["alreadySpent"] == true => {
+                self.fail("the node's change had already been spent; the payment is counted as spent".into());
+                self.landed(token, 0);
+                Some(0)
+            }
             Ok(v) => {
                 let back = v["amount"].as_u64().unwrap_or(0);
                 self.landed(token, back);
@@ -1063,10 +1213,15 @@ impl<D: Deps> Engine<D> {
         }
         // Per model: the nodes offering it, cheapest first (where an answer goes first).
         let mut by: BTreeMap<String, Vec<(f64, String, Price, String)>> = BTreeMap::new();
+        let mut caps: BTreeMap<String, (bool, bool)> = BTreeMap::new();
         for (i, o) in &offers {
             let label = self.label(*i);
             for (id, (name, p)) in &o.models {
                 by.entry(id.clone()).or_default().push((p.prompt + p.completion, name.clone(), *p, label.clone()));
+                // a model takes tools (a json_schema) when any node offering it does: the answer goes there
+                let c = o.caps.get(id).copied().unwrap_or((true, false));
+                let e = caps.entry(id.clone()).or_insert((false, false));
+                *e = (e.0 || c.0, e.1 || c.1);
             }
         }
         let round = |x: f64| (x * 1e6 * 100.0).round() / 100.0;
@@ -1076,7 +1231,8 @@ impl<D: Deps> Engine<D> {
                     v.sort_by(|a, b| a.0.total_cmp(&b.0));
                     let (_, name, p, _) = v[0].clone();
                     let via: Vec<String> = v.into_iter().map(|x| x.3).collect();
-                    json!({ "id": id, "name": name, "privacy": "standard", "tools": false, "jsonSchema": false, "price": { "in": round(p.prompt), "out": round(p.completion), "per": 1_000_000, "request": p.request }, "unit": self.cfg.unit, "via": via })
+                    let (tools, schema) = caps.get(&id).copied().unwrap_or((true, false));
+                    json!({ "id": id, "name": name, "privacy": "standard", "tools": tools, "jsonSchema": schema, "price": { "in": round(p.prompt), "out": round(p.completion), "per": 1_000_000, "request": p.request }, "unit": self.cfg.unit, "via": via })
                 })
                 .collect(),
         ))
@@ -1107,7 +1263,8 @@ mod tests {
         assert_eq!(o["max_tokens"], 1024);
         assert_eq!(outgoing(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }], "max_tokens": 99999 }), 1024).unwrap()["max_tokens"], 8192);
         assert_eq!(outgoing(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }], "stop": ["a", "b"] }), 1024).unwrap()["stop"], json!(["a", "b"]));
-        assert!(outgoing(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }], "tools": [{}] }), 1024).is_err());
+        assert!(outgoing(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }], "tools": [1] }), 1024).is_err());
+        assert!(outgoing(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }], "tools": {} }), 1024).is_err());
         assert!(outgoing(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }], "temperature": 3 }), 1024).is_err());
         assert!(outgoing(&json!({ "model": "m", "messages": [{ "role": "tool", "content": "x" }] }), 1024).is_err());
     }
@@ -1154,7 +1311,7 @@ mod tests {
     }
 
     impl Deps for Fake {
-        fn http(&self, method: &str, url: &str, headers: &[(String, String)], _body: &[u8], _iso: &str) -> Result<Answer, String> {
+        fn http(&self, method: &str, url: &str, headers: &[(String, String)], sent: &[u8], _iso: &str) -> Result<Answer, String> {
             let paid = headers.iter().find(|(k, _)| k == "x-cashu").map(|(_, v)| v.clone()).unwrap_or_default();
             self.log.lock().unwrap().push(format!("{method} {url} {paid}"));
             if self.down || (self.refund_down && url.ends_with("/v1/balance/refund")) {
@@ -1186,7 +1343,10 @@ mod tests {
             if let Some(c) = &self.change {
                 h.push(("x-cashu".to_string(), c.clone()));
             }
-            let body = if self.status == 200 { json!({ "id": "gen-1", "choices": [{ "message": { "role": "assistant", "content": "Paris" } }], "usage": { "prompt_tokens": self.usage.0, "completion_tokens": self.usage.1 } }) } else { json!({ "detail": { "error": { "message": "upstream down" } } }) };
+            let tools = serde_json::from_slice::<Value>(sent).ok().is_some_and(|b| b.get("tools").is_some());
+            let body = if self.status == 200 && tools {
+                json!({ "id": "gen-1", "choices": [{ "finish_reason": "tool_calls", "message": { "role": "assistant", "content": null, "tool_calls": [{ "id": "call_1", "type": "function", "function": { "name": "weather", "arguments": "{\"city\":\"Brno\"}" } }] } }], "usage": { "prompt_tokens": self.usage.0, "completion_tokens": self.usage.1 } })
+            } else if self.status == 200 { json!({ "id": "gen-1", "choices": [{ "message": { "role": "assistant", "content": "Paris" } }], "usage": { "prompt_tokens": self.usage.0, "completion_tokens": self.usage.1 } }) } else { json!({ "detail": { "error": { "message": "upstream down" } } }) };
             Ok(Answer { status: self.status, headers: h, body: body.to_string().into_bytes() })
         }
         fn wallet(&self, method: &str, args: &[Value]) -> Result<Value, String> {
@@ -1197,7 +1357,9 @@ mod tests {
                 "spend" => Ok(json!({ "token": format!("TOKEN{n}"), "amount": args[1].as_u64().unwrap() + 1 })),
                 "settle" if *self.settle_fails.lock().unwrap() => Err("the mint is unreachable".into()),
                 "settle" if args[1] == "" => Ok(json!({ "amount": 0 })),
-                "settle" if args[1] == "GARBAGE" => Err("not a Cashu token".into()),
+                "settle" if args[1] == "GARBAGE" => Err("change is not a Cashu token: bad prefix".into()),
+                "settle" if args[1] == "SPENT" => Ok(json!({ "state": "done", "amount": 0, "alreadySpent": true })),
+                "settle" if args[1] == "BUSY" => Err("busy: too many wallet requests at once".into()),
                 "settle" => Ok(json!({ "amount": 3 })),
                 "reclaim" => {
                     // TOKENn is the n-th spend, worth what was asked + 1
@@ -1570,6 +1732,8 @@ mod tests {
         log: M<Vec<String>>,
         fails: &'static str,
         mints_b: &'static str,
+        /// `supported_parameters` node A lists for "m" (none: the field is left out).
+        params_a: Option<&'static str>,
     }
     impl Deps for Two {
         fn http(&self, m: &str, url: &str, h: &[(String, String)], _b: &[u8], _i: &str) -> Result<Answer, String> {
@@ -1582,7 +1746,11 @@ mod tests {
             if url.ends_with("/v1/models") {
                 // a.example.org is cheaper, so it is tried first
                 let p = if url.contains("a.example.org") { "0.0001" } else { "0.001" };
-                return Ok(Answer { status: 200, headers: vec![], body: format!(r#"{{"data":[{{"id":"m","sats_pricing":{{"prompt":{p},"completion":{p}}}}},{{"id":"only-{}","sats_pricing":{{"prompt":0.001,"completion":0.001}}}}]}}"#, if url.contains("a.") { "a" } else { "b" }).into_bytes() });
+                let sp = match (url.contains("a.example.org"), self.params_a) {
+                    (true, Some(l)) => format!(r#","supported_parameters":{l}"#),
+                    _ => String::new(),
+                };
+                return Ok(Answer { status: 200, headers: vec![], body: format!(r#"{{"data":[{{"id":"m"{sp},"sats_pricing":{{"prompt":{p},"completion":{p}}}}},{{"id":"only-{}","sats_pricing":{{"prompt":0.001,"completion":0.001}}}}]}}"#, if url.contains("a.") { "a" } else { "b" }).into_bytes() });
             }
             if url.ends_with("/v1/balance/refund") {
                 return Ok(Answer { status: 404, headers: vec![], body: b"{}".to_vec() });
@@ -1612,7 +1780,7 @@ mod tests {
     fn two(fails: &'static str, mints_b: &'static str) -> (Engine<Two>, tempfile::TempDir) {
         let d = tempfile::tempdir().unwrap();
         let cfg = Config { nodes: vec![node("A", &["https://a.example.org"]), node("B", &["https://b.example.org"])], ..Config::default() };
-        let e = Engine::open(Two { log: M::new(vec![]), fails, mints_b }, cfg, d.path().join("s.json")).unwrap();
+        let e = Engine::open(Two { log: M::new(vec![]), fails, mints_b, params_a: None }, cfg, d.path().join("s.json")).unwrap();
         e.st.lock().unwrap().grant = Some("G".into());
         *e.grant_seen.lock().unwrap() = json!({ "state": "active", "mint": "https://cashu.cz/" });
         (e, d)
@@ -1670,5 +1838,134 @@ mod tests {
         let log = e.deps.log.lock().unwrap().clone();
         assert!(log.iter().any(|l| l == "POST https://b.example.org/v1/balance/refund T"), "{log:?}");
         assert!(!log.iter().any(|l| l.starts_with("POST https://a.example.org/v1/balance")), "{log:?}");
+    }
+
+    fn tools_req() -> Value {
+        json!({ "model": "m", "max_tokens": 100, "tool_choice": "auto", "parallel_tool_calls": false,
+            "tools": [{ "type": "function", "function": { "name": "weather", "description": "the weather in a city", "parameters": { "type": "object", "properties": { "city": { "type": "string" } } } } }],
+            "messages": [
+                { "role": "system", "content": "be brief" },
+                { "role": "user", "content": "weather in Brno?", "name": "me" },
+                { "role": "assistant", "content": null, "tool_calls": [{ "id": "call_0", "type": "function", "function": { "name": "weather", "arguments": "{\"city\":\"Brno\"}" }, "x": 1 }] },
+                { "role": "tool", "tool_call_id": "call_0", "content": "sunny", "name": "weather" }
+            ] })
+    }
+
+    #[test]
+    fn tool_requests_leave_whole() {
+        let o = outgoing(&tools_req(), 1024).unwrap();
+        assert_eq!(o["tools"], tools_req()["tools"]);
+        assert_eq!(o["tool_choice"], "auto");
+        assert_eq!(o["parallel_tool_calls"], false);
+        assert_eq!(o["messages"][1], json!({ "role": "user", "content": "weather in Brno?" }), "a user's name stays home");
+        assert_eq!(o["messages"][2], json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "call_0", "type": "function", "function": { "name": "weather", "arguments": "{\"city\":\"Brno\"}" } }] }));
+        assert_eq!(o["messages"][3], json!({ "role": "tool", "content": "sunny", "tool_call_id": "call_0" }));
+        assert_eq!(o["stream"], false);
+        // legacy functions
+        let f = outgoing(&json!({ "model": "m", "functions": [{ "name": "f", "parameters": {} }], "function_call": { "name": "f" },
+            "messages": [{ "role": "user", "content": "x" }, { "role": "assistant", "content": null, "function_call": { "name": "f", "arguments": "{}" } }, { "role": "function", "name": "f", "content": "1" }] }), 1024).unwrap();
+        assert_eq!(f["functions"][0]["name"], "f");
+        assert_eq!(f["messages"][2], json!({ "role": "function", "content": "1", "name": "f" }));
+        // an empty tool list is no tools; "auto" without tools says nothing
+        let e = outgoing(&json!({ "model": "m", "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "messages": [{ "role": "user", "content": "x" }] }), 1024).unwrap();
+        assert!(e.get("tools").is_none() && e.get("tool_choice").is_none() && e.get("parallel_tool_calls").is_none(), "{e}");
+        assert!(!wants_tools(&e));
+        let bad = |m: Value| outgoing(&json!({ "model": "m", "messages": m }), 1024).is_err();
+        assert!(bad(json!([{ "role": "tool", "content": "x" }])), "a tool message names its call");
+        assert!(bad(json!([{ "role": "assistant", "content": null }])), "an assistant without calls has text");
+        assert!(bad(json!([{ "role": "assistant", "content": null, "tool_calls": [{ "id": "c" }] }])));
+        assert!(bad(json!([{ "role": "assistant", "content": null, "tool_calls": [] }])));
+        assert!(bad(json!([{ "role": "user", "content": [{ "type": "image_url" }] }])));
+        assert!(bad(json!([{ "role": "developer", "content": "x" }])));
+        let too_many: Vec<Value> = (0..129).map(|i| json!({ "type": "function", "function": { "name": format!("f{i}") } })).collect();
+        assert!(outgoing(&json!({ "model": "m", "tools": too_many, "messages": [{ "role": "user", "content": "x" }] }), 1024).is_err());
+        let big = json!([{ "type": "function", "function": { "name": "f", "description": "x".repeat(70_000) } }]);
+        assert!(outgoing(&json!({ "model": "m", "tools": big, "messages": [{ "role": "user", "content": "x" }] }), 1024).is_err());
+        assert!(outgoing(&json!({ "model": "m", "tool_choice": { "type": "function", "function": { "name": "f" } }, "messages": [{ "role": "user", "content": "x" }] }), 1024).is_err(), "a named tool that isn't there");
+        assert!(outgoing(&json!({ "model": "m", "response_format": { "type": "xml" }, "messages": [{ "role": "user", "content": "x" }] }), 1024).is_err());
+    }
+
+    #[test]
+    fn prepay_counts_tools_and_calls() {
+        let p = Price { prompt: 0.01, completion: 0.0, request: 0.0 };
+        let plain = json!({ "messages": [{ "role": "user", "content": "x" }], "max_tokens": 1 });
+        let mut with = plain.clone();
+        with["tools"] = json!([{ "type": "function", "function": { "name": "f", "description": "y".repeat(3000) } }]);
+        assert!(prompt_tokens(&with) >= prompt_tokens(&plain) + 1000, "the tool definitions are read too");
+        let call = json!({ "messages": [{ "role": "assistant", "content": null, "tool_calls": [{ "id": "c", "type": "function", "function": { "name": "f", "arguments": "z".repeat(3000) } }] }], "max_tokens": 1 });
+        assert!(prompt_tokens(&call) >= 1000);
+        assert!(prepay(p, &with) > prepay(p, &plain) + 9);
+    }
+
+    #[test]
+    fn a_tool_call_comes_back_whole() {
+        let (e, _d) = engine(fake());
+        let r = e.chat(&tools_req()).unwrap();
+        let m = &r["response"]["choices"][0]["message"];
+        assert_eq!(m["tool_calls"][0]["function"]["name"], "weather", "{r}");
+        assert_eq!(m["tool_calls"][0]["function"]["arguments"], "{\"city\":\"Brno\"}");
+        assert_eq!(r["response"]["choices"][0]["finish_reason"], "tool_calls");
+        let ms = e.models().unwrap();
+        assert_eq!(ms[0]["tools"], true, "a node that doesn't list supported_parameters passes tools on");
+        assert_eq!(ms[0]["jsonSchema"], false);
+    }
+
+    #[test]
+    fn model_caps_follow_supported_parameters() {
+        assert_eq!(model_caps(&json!({})), (true, false));
+        assert_eq!(model_caps(&json!({ "supported_parameters": ["tools", "tool_choice", "structured_outputs"] })), (true, true));
+        assert_eq!(model_caps(&json!({ "supported_parameters": ["temperature", "response_format"] })), (false, true));
+        assert_eq!(model_caps(&json!({ "supported_parameters": [] })), (false, false));
+    }
+
+    #[test]
+    fn tool_requests_go_only_to_nodes_whose_model_takes_tools() {
+        // A is cheaper but its "m" lists no tools: a tool request goes to B, a plain one to A
+        let (mut e, _d) = two("nothing", r#"["https://cashu.cz"]"#);
+        e.deps.params_a = Some(r#"["temperature","max_tokens"]"#);
+        e.fetch_due(false);
+        let m = e.models().unwrap().as_array().unwrap().iter().find(|m| m["id"] == "m").unwrap().clone();
+        assert_eq!(m["tools"], true, "B passes them on: {m}");
+        let mut t = req();
+        t["tools"] = json!([{ "type": "function", "function": { "name": "f" } }]);
+        assert_eq!(e.chat(&t).unwrap()["node"], "B");
+        assert_eq!(e.chat(&req()).unwrap()["node"], "A");
+        // only A has only-a, and it takes no tools there either? (it lists nothing: tools pass)
+        let mut s = req();
+        s["response_format"] = json!({ "type": "json_schema", "json_schema": { "name": "x", "schema": {} } });
+        let err = e.chat(&s).unwrap_err();
+        assert!(err.contains("json_schema"), "{err}");
+    }
+
+    #[test]
+    fn a_model_no_node_takes_tools_for_says_so() {
+        let (mut e, _d) = two("nothing", r#"["https://mint.minibits.cash/Bitcoin"]"#);
+        e.deps.params_a = Some("[]");
+        e.fetch_due(false);
+        // B doesn't take the grant's mint, so "m" is A's alone, without tools
+        let m = e.models().unwrap().as_array().unwrap().iter().find(|m| m["id"] == "m").unwrap().clone();
+        assert_eq!(m["tools"], false, "{m}");
+    }
+
+    #[test]
+    fn change_spent_elsewhere_counts_as_spent() {
+        let (e, _d) = engine(Fake { change: Some("SPENT".into()), ..fake() });
+        let r = e.chat(&req()).unwrap();
+        assert_eq!(r["response"]["choices"][0]["message"]["content"], "Paris");
+        let st = e.st.lock().unwrap().clone();
+        assert!(st.unsettled.is_empty() && st.paid_to.is_empty() && st.owed.is_empty(), "{st:?}");
+        assert_eq!(r["changePending"], false);
+        assert_eq!(st.overcharged, 1, "the node kept the change: {st:?}");
+        assert_eq!(st.spent, r["cost"].as_u64().unwrap(), "{st:?}");
+        assert!(!log(&e).iter().any(|l| l.contains("/v1/balance/refund") || l.starts_with("wallet reclaim")), "the wallet closed the payment: nothing to ask for");
+    }
+
+    #[test]
+    fn a_busy_wallet_leaves_the_change_for_later() {
+        let (e, _d) = engine(Fake { change: Some("BUSY".into()), ..fake() });
+        let r = e.chat(&req()).unwrap();
+        assert_eq!(r["changePending"], true, "{r}");
+        let st = e.st.lock().unwrap().clone();
+        assert_eq!(st.unsettled.values().next().map(String::as_str), Some("BUSY"), "kept to settle again");
     }
 }
