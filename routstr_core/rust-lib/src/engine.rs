@@ -26,7 +26,8 @@ pub fn now_ms() -> u64 {
 pub struct Config {
     /// The node (https, or plain http at an onion address).
     pub node: String,
-    /// The mint the wallet pays from; the node must list it in /v1/info.
+    /// The mint the wallet pays from; the node must list it in /v1/info. Empty (the default):
+    /// any mint the node takes, and the user picks one when allowing it in Cashu Wallet.
     pub mint: String,
     pub unit: String,
     /// The most one request may cost, in `unit`.
@@ -41,7 +42,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             node: "http://fm633miel2afheanqq4uxyilpw2gbwend5uyehhko7i63rvpywllryad.onion".into(),
-            mint: "https://mint.minibits.cash/Bitcoin".into(),
+            mint: String::new(),
             unit: "sat".into(),
             max_per_request: 200,
             weekly_limit: 1000,
@@ -219,7 +220,10 @@ pub struct State {
 #[derive(Debug, Clone, Default)]
 pub struct Offer {
     pub name: String,
+    /// Normalized, for comparing.
     pub mints: Vec<String>,
+    /// As the node wrote them (a mint URL's path is case-sensitive), for the wallet.
+    pub mint_urls: Vec<String>,
     pub models: BTreeMap<String, (String, Price)>,
 }
 
@@ -313,7 +317,8 @@ impl<D: Deps> Engine<D> {
         let list = self.get("/v1/models", MAX_MODELS_BYTES)?;
         let mut o = Offer {
             name: info["name"].as_str().unwrap_or("").chars().take(64).collect(),
-            mints: info["mints"].as_array().map(|a| a.iter().filter_map(|m| m.as_str().map(norm_mint)).collect()).unwrap_or_default(),
+            mints: vec![],
+            mint_urls: info["mints"].as_array().map(|a| a.iter().filter_map(|m| m.as_str()).filter(|m| m.starts_with("https://") && m.len() <= 256).take(16).map(str::to_string).collect()).unwrap_or_default(),
             models: BTreeMap::new(),
         };
         for m in list["data"].as_array().or(list.as_array()).into_iter().flatten().filter(|m| chat_model(m)).take(2000) {
@@ -322,7 +327,11 @@ impl<D: Deps> Engine<D> {
                 o.models.insert(id.to_string(), (name, p));
             }
         }
-        if !o.mints.contains(&norm_mint(&self.cfg.mint)) {
+        o.mints = o.mint_urls.iter().map(|m| norm_mint(m)).collect();
+        if o.mints.is_empty() {
+            return Err("the node names no mint it takes".into());
+        }
+        if !self.cfg.mint.is_empty() && !o.mints.contains(&norm_mint(&self.cfg.mint)) {
             return Err(format!("the node doesn't take coins from {} (it takes {})", self.cfg.mint, o.mints.join(", ")));
         }
         *self.offer.lock().unwrap() = Some((o.clone(), now_ms()));
@@ -330,10 +339,12 @@ impl<D: Deps> Engine<D> {
     }
 
     /// Asks the wallet for the grant that pays for answers (the user approves it there).
-    pub fn ensure_grant(&self) -> Result<Value, String> {
+    /// With no mint configured, it offers every mint the node takes and the user picks one.
+    pub fn ensure_grant(&self, offer: &Offer) -> Result<Value, String> {
+        let mints = if self.cfg.mint.is_empty() { serde_json::to_string(&offer.mint_urls).map_err(|e| e.to_string())? } else { self.cfg.mint.clone() };
         let r = self.deps.wallet(
             "request_grant",
-            &[json!(self.cfg.mint), json!(self.cfg.unit), json!(self.cfg.weekly_limit), json!("week"), json!("Pays Routstr AI nodes per answer, in sats")],
+            &[json!(mints), json!(self.cfg.unit), json!(self.cfg.weekly_limit), json!("week"), json!("Pays Routstr AI nodes per answer, in sats")],
         )?;
         let g = &r["grant"];
         self.note(|s| s.grant = g["id"].as_str().map(str::to_string));
@@ -349,18 +360,29 @@ impl<D: Deps> Engine<D> {
     /// Keeps things ready, on a worker: asks for the grant, sees whether the user approved it,
     /// settles change left over, and learns the node's models. Returns whether all is ready.
     pub fn refresh(&self) -> bool {
-        let mut ready = true;
-        if let Err(e) = self.offer() {
-            self.fail(format!("the node: {e}"));
-            ready = false;
-        }
+        let offer = match self.offer() {
+            Ok(o) => o,
+            Err(e) => {
+                self.fail(format!("the node: {e}"));
+                return false;
+            }
+        };
         let mut g = if self.st.lock().unwrap().grant.is_some() { self.grant_state().unwrap_or(Value::Null) } else { Value::Null };
-        // A grant for another mint or unit (config.json changed): ask for one that pays this node.
-        if !g.is_null() && (g["mint"].as_str().map(norm_mint) != Some(norm_mint(&self.cfg.mint)) || g["unit"].as_str() != Some(self.cfg.unit.as_str())) {
-            g = Value::Null;
+        // A grant this node can't be paid from (another mint or unit, config.json changed), or one
+        // the user ended: ask again.
+        if !g.is_null() {
+            let m = g["mint"].as_str().map(norm_mint).unwrap_or_default();
+            let usable = g["unit"].as_str() == Some(self.cfg.unit.as_str())
+                && (if self.cfg.mint.is_empty() { offer.mints.contains(&m) } else { m == norm_mint(&self.cfg.mint) })
+                // A revoked grant is asked for again (that's how the user moves it to another mint);
+                // a denial stays the user's word.
+                && g["state"] != "revoked";
+            if !usable {
+                g = Value::Null;
+            }
         }
         if g.is_null() {
-            match self.ensure_grant() {
+            match self.ensure_grant(&offer) {
                 Ok(n) => g = n,
                 Err(e) => {
                     self.fail(format!("the wallet: {e}"));
@@ -387,7 +409,7 @@ impl<D: Deps> Engine<D> {
                 }
             }
         }
-        g["state"] == "active" && ready
+        g["state"] == "active"
     }
 
     pub fn chat(&self, input: &Value) -> Result<Value, String> {
@@ -598,11 +620,12 @@ impl<D: Deps> Engine<D> {
         let ready = grant["state"] == "active" && offer.is_some();
         let mut setup = vec![];
         if grant["state"] != "active" {
-            setup.push(json!({ "label": "Allow it to pay", "help": if grant["state"] == "pending" { "Open Cashu Wallet → Apps and allow routstr_core to spend sats, up to the weekly limit." } else { "Install Cashu Wallet, then allow routstr_core there." } }));
+            setup.push(json!({ "label": "Allow it to pay", "help": if grant["state"] == "pending" { "Open Cashu Wallet → Apps, pick a mint where you have sats, and allow routstr_core (up to the weekly limit)." } else { "Install Cashu Wallet, then allow routstr_core there." } }));
         }
         let short = s.last_error.as_deref().is_some_and(|e| e.contains("top up") || e.contains("over the limit"));
-        if s.requests == 0 || short {
-            setup.push(json!({ "label": "Fund it", "value": self.cfg.mint, "help": format!("In Cashu Wallet → Top up, pick this mint, unit {}, bolt11, and pay the Lightning invoice. A short answer costs about a sat; 1000 sats last a long time.", self.cfg.unit) }));
+        if grant["state"] == "active" && (s.requests == 0 || short) {
+            let mint = grant["mint"].as_str().unwrap_or("").to_string();
+            setup.push(json!({ "label": "Fund it", "value": mint, "help": format!("It pays from this mint (the one you picked in Cashu Wallet). Top up there: Top up → this mint, unit {}, bolt11, pay the Lightning invoice, Check. A short answer costs about a sat. To pay from another mint, revoke routstr_core in Cashu Wallet → Apps; it asks again and you pick.", self.cfg.unit) }));
         }
         if offer.is_none() {
             setup.push(json!({ "label": "Reach the node", "value": self.cfg.node, "help": "Waiting for the Routstr node to answer over Tor (the first time can take a minute)." }));
@@ -772,7 +795,11 @@ mod tests {
 
     #[test]
     fn a_node_that_refuses_our_mint_is_not_used() {
-        let (e, _d) = engine(Fake { mints: r#"["https://other.mint"]"#, ..fake() });
+        // Only when config.json names a mint: by default any mint the node takes will do.
+        let (mut e, _d) = engine(Fake { mints: r#"["https://other.mint"]"#, ..fake() });
+        assert!(e.offer().is_ok());
+        e.cfg.mint = "https://mint.minibits.cash/Bitcoin".into();
+        *e.offer.lock().unwrap() = None;
         assert!(e.offer().unwrap_err().contains("doesn't take coins"));
         assert!(e.chat(&req()).is_err());
         assert!(!log(&e).iter().any(|l| l.starts_with("wallet spend")));
@@ -910,7 +937,8 @@ mod tests {
         e.st.lock().unwrap().grant = Some("OLD".into());
         assert!(!e.refresh());
         assert_eq!(e.st.lock().unwrap().grant.as_deref(), Some("NEW"));
-        assert!(e.deps.0.lock().unwrap().iter().any(|l| l.starts_with("request_grant \"https://mint.minibits.cash/Bitcoin\"")));
+        // It offers the wallet every mint the node takes (the user picks one), URLs as the node wrote them.
+        assert!(e.deps.0.lock().unwrap().iter().any(|l| l.starts_with("request_grant \"[") && l.contains("mint.minibits.cash/Bitcoin")), "{:?}", e.deps.0.lock().unwrap());
     }
 
     #[test]
@@ -920,6 +948,11 @@ mod tests {
         assert_eq!(d["ready"], false);
         assert_eq!(d["privacy"], "standard");
         let labels: Vec<_> = d["setup"].as_array().unwrap().iter().map(|s| s["label"].as_str().unwrap().to_string()).collect();
-        assert!(labels.contains(&"Allow it to pay".to_string()) && labels.contains(&"Fund it".to_string()), "{labels:?}");
+        assert!(labels.contains(&"Allow it to pay".to_string()) && !labels.contains(&"Fund it".to_string()), "{labels:?}");
+        // Once allowed, it says where to top up: the mint the user picked.
+        *e.grant_seen.lock().unwrap() = json!({ "state": "active", "mint": "https://cashu.cz" });
+        let d = e.describe();
+        let fund = d["setup"].as_array().unwrap().iter().find(|s| s["label"] == "Fund it").cloned().unwrap();
+        assert_eq!(fund["value"], "https://cashu.cz");
     }
 }

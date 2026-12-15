@@ -246,7 +246,7 @@ impl RoutstrCoreModule for RoutstrCoreImpl {
                     loop {
                         let ready = e.refresh();
                         emit_changed("ready");
-                        let wait = if ready { Duration::from_secs(600) } else { Duration::from_secs(20) };
+                        let wait = if ready { Duration::from_secs(60) } else { Duration::from_secs(20) };
                         let _ = rx.recv_timeout(wait);
                     }
                 });
