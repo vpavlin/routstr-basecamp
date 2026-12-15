@@ -532,8 +532,11 @@ impl<D: Deps> Engine<D> {
             }
             // Settle the payment before anything else can fail. No change header: ask the node for
             // it, else take the coins back; whatever comes back is what the request cost.
-            let back = match answer.header("x-cashu").filter(|c| !c.trim().is_empty()) {
-                Some(c) => self.collect(&token, c),
+            // The change: in the X-Cashu header, or, when the node's own provider failed, as a full refund
+            // in the error body (routstr-core: error.refund_token); else ask the node for it.
+            let refund = v["error"]["refund_token"].as_str().or(detail["error"]["refund_token"].as_str()).filter(|c| c.starts_with("cashu")).map(str::to_string);
+            let back = match answer.header("x-cashu").filter(|c| !c.trim().is_empty()).map(str::to_string).or(refund) {
+                Some(c) => self.collect(&token, &c),
                 None => self.recover(&token),
             };
             let pending = back.is_none();
@@ -542,6 +545,12 @@ impl<D: Deps> Engine<D> {
                 let msg = detail["error"]["message"].as_str().or(detail["error"].as_str()).or(detail["message"].as_str()).or(v["detail"].as_str()).map(|m| m.chars().take(300).collect::<String>()).unwrap_or_else(|| format!("HTTP {}", answer.status));
                 if !pending {
                     self.note(|s| s.spent += cost);
+                }
+                // the node's provider failed: say so, and that the payment came back
+                let up = v["error"]["upstream_status"].as_u64().or(detail["error"]["upstream_status"].as_u64());
+                if v["error"]["type"] == "upstream_error" || up.is_some() {
+                    let back_note = if pending { "your payment is being returned" } else { "your payment came back" };
+                    return Err(format!("the Routstr node's provider couldn't answer{} ({back_note}). Try again, or pick another model.", up.map(|c| format!(" (HTTP {c})")).unwrap_or_default()));
                 }
                 return Err(format!("the node: {msg}"));
             }
@@ -993,6 +1002,38 @@ mod tests {
         assert!(!log.iter().any(|l| l.starts_with("POST http://abc.onion")), "{log:?}");
         // the address that answered is tried first next time
         assert_eq!(e.node().unwrap(), "https://node.example.org");
+    }
+
+    #[test]
+    fn a_provider_failure_refund_in_the_body_is_collected() {
+        struct Up(M<Vec<String>>);
+        impl Deps for Up {
+            fn http(&self, m: &str, url: &str, _h: &[(String, String)], _b: &[u8], _i: &str) -> Result<Answer, String> {
+                self.0.lock().unwrap().push(format!("{m} {url}"));
+                if url.ends_with("/chat/completions") {
+                    let body = json!({ "error": { "message": "Error forwarding request to upstream", "type": "upstream_error", "upstream_status": 503, "refund_token": "cashuBREFUND" } });
+                    return Ok(Answer { status: 502, headers: vec![], body: body.to_string().into_bytes() });
+                }
+                let body = if url.ends_with("/v1/info") { r#"{"mints":["https://mint.minibits.cash/Bitcoin"]}"#.to_string() } else { MODELS.to_string() };
+                Ok(Answer { status: 200, headers: vec![], body: body.into_bytes() })
+            }
+            fn wallet(&self, method: &str, args: &[Value]) -> Result<Value, String> {
+                self.0.lock().unwrap().push(format!("wallet {method} {}", args.get(1).map(|a| a.to_string()).unwrap_or_default()));
+                match method {
+                    "spend" => Ok(json!({ "token": "TOKEN", "amount": args[1].as_u64().unwrap() })),
+                    "settle" => Ok(json!({ "amount": args[1].as_str().map_or(0, |_| 7) })),
+                    _ => Err(format!("unexpected {method}")),
+                }
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let e = Engine::open(Up(M::new(vec![])), Config { node: "http://n.onion".into(), alternates: vec![], ..Config::default() }, d.path().join("s.json")).unwrap();
+        e.st.lock().unwrap().grant = Some("G".into());
+        let err = e.chat(&req()).unwrap_err();
+        assert!(err.contains("provider couldn't answer (HTTP 503)") && err.contains("came back"), "{err}");
+        let log = e.deps.0.lock().unwrap().clone();
+        assert!(log.iter().any(|l| l == "wallet settle \"cashuBREFUND\""), "{log:?}");
+        assert!(!log.iter().any(|l| l.ends_with("/v1/balance/refund")), "no extra round trip: {log:?}");
     }
 
     #[test]

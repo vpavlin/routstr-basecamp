@@ -1,7 +1,7 @@
 {
   "name": "routstr_core",
   "display_name": "Routstr",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "type": "core",
   "interface": "cdylib",
   "concurrency": "single",
