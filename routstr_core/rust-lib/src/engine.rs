@@ -806,6 +806,14 @@ impl<D: Deps> Engine<D> {
         let model = body["model"].as_str().ok_or("model is needed")?.to_string();
         let grant = self.st.lock().unwrap().grant.clone().ok_or("set up the wallet grant first (Cashu Wallet → Apps)")?;
         self.fetch_due(true);
+        // Right after a start the grant's mint isn't known until the wallet answers: ask now, so
+        // only nodes that take coins from it are tried (a node handed coins from a mint it doesn't
+        // take answers "mint unreachable").
+        if self.grant_mint().is_empty() {
+            if let Ok(n) = self.grant_state() {
+                *self.grant_seen.lock().unwrap() = n;
+            }
+        }
         let mint = self.grant_mint();
         let (tools, schema) = (wants_tools(&body), wants_schema(&body));
         let with_model: Vec<(usize, Offer)> = self.offers("").into_iter().filter(|(_, o)| o.models.contains_key(&model)).collect();
@@ -1669,7 +1677,8 @@ mod tests {
     fn cancel_before_paying_costs_nothing() {
         let (e, _d) = engine(fake());
         assert_eq!(e.chat_cancellable(&req(), &|| true).unwrap_err(), "cancelled");
-        assert!(!log(&e).iter().any(|l| l.starts_with("wallet")));
+        // only a read of the grant (status) may happen; nothing is paid or taken
+        assert!(!log(&e).iter().any(|l| l.starts_with("wallet") && !l.starts_with("wallet status")), "{:?}", log(&e));
     }
 
     #[test]
@@ -1772,9 +1781,21 @@ mod tests {
                 "settle" if args[1].as_str().is_some_and(|c| c.starts_with("cashuB")) => Ok(json!({ "amount": 1000 })),
                 "settle" => Ok(json!({ "amount": 0 })),
                 "reclaim" => Ok(json!({ "amount": 1000 })),
+                "status" => Ok(json!({ "grants": [{ "id": "G", "state": "active", "mint": "https://cashu.cz" }] })),
                 _ => Err(format!("unexpected {method}")),
             }
         }
+    }
+
+    #[test]
+    fn right_after_a_start_only_nodes_that_take_the_grants_mint_are_tried() {
+        // The grant's mint isn't known yet (no refresh has run); B doesn't take cashu.cz.
+        let (e, _d) = two("a.example.org", r#"["https://mint.minibits.cash/Bitcoin"]"#);
+        *e.grant_seen.lock().unwrap() = Value::Null;
+        let err = e.chat(&req()).unwrap_err();
+        let log = e.deps.log.lock().unwrap().clone();
+        assert!(!log.iter().any(|l| l.contains("b.example.org/v1/chat")), "B was handed coins it can't take: {log:?}");
+        assert!(err.contains("nothing was spent") || err.contains("couldn't answer"), "{err}");
     }
 
     fn two(fails: &'static str, mints_b: &'static str) -> (Engine<Two>, tempfile::TempDir) {
