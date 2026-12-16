@@ -57,6 +57,12 @@ The defaults can be changed in `config.json` in the module's data folder (Baseca
 | `max_per_request` | `200` | the most one request may cost |
 | `default_max_tokens` | `1024` | when the caller doesn't say |
 
+## Run a node (sell inference)
+
+To sell inference from your own model or provider credits on Routstr, run routstr-core with
+AI Gateway in front of the model: [docs/run-a-node.md](docs/run-a-node.md)
+([ADR 0002](docs/adr/0002-node-reuses-routstr-core.md)).
+
 ## Build and test
 
 Nix with flakes. The builder is logos-module-builder 0.4.0 (Basecamp 0.4.x).

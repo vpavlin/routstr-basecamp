@@ -1,6 +1,6 @@
 # ADR 0001: A Routstr node as a Logos module (`routstr_node`)
 
-Status: proposed (2026-12-16). Experimental; nothing in it is published.
+Status: **superseded** by [ADR 0002](0002-node-reuses-routstr-core.md) (2026-12-16): a node runs routstr-core; the engine below stays as a reference only.
 
 ## Context
 
