@@ -55,8 +55,11 @@ pub fn builtin_nodes() -> Vec<NodeCfg> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
-    /// The nodes to use. Empty: the built-in list.
+    /// The nodes to use, before the built-in list (see `builtin`).
     pub nodes: Vec<NodeCfg>,
+    /// Whether the built-in list of public nodes is used too. Unset (as in a config.json written
+    /// before this setting existed): only when `nodes` is empty.
+    pub builtin: Option<bool>,
     /// One more node, used first (the setting from before there were several): its address, and
     /// `alternates`, other addresses of the same node.
     pub node: String,
@@ -75,7 +78,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { nodes: vec![], node: String::new(), alternates: vec![], mint: String::new(), unit: "sat".into(), max_per_request: 200, weekly_limit: 1000, default_max_tokens: 1024 }
+        Config { nodes: vec![], builtin: None, node: String::new(), alternates: vec![], mint: String::new(), unit: "sat".into(), max_per_request: 200, weekly_limit: 1000, default_max_tokens: 1024 }
     }
 }
 
@@ -86,7 +89,10 @@ impl Config {
         if !self.node.trim().is_empty() {
             want.push(NodeCfg { name: String::new(), urls: std::iter::once(self.node.clone()).chain(self.alternates.iter().cloned()).collect() });
         }
-        want.extend(if self.nodes.is_empty() { builtin_nodes() } else { self.nodes.clone() });
+        want.extend(self.nodes.iter().cloned());
+        if self.builtin.unwrap_or(self.nodes.is_empty()) {
+            want.extend(builtin_nodes());
+        }
         let mut out: Vec<NodeCfg> = vec![];
         for n in want {
             let mut urls: Vec<String> = vec![];
@@ -101,7 +107,75 @@ impl Config {
         }
         out
     }
+
+    /// The settings AI Gateway shows for this connector (ai-connector/1 `settings`): the user's
+    /// own nodes, whether the public list is used too, and the most one answer may cost.
+    pub fn settings(&self) -> Value {
+        let mut mine: Vec<String> = vec![];
+        if !self.node.trim().is_empty() {
+            mine.push(std::iter::once(self.node.as_str()).chain(self.alternates.iter().map(String::as_str)).collect::<Vec<_>>().join(" "));
+        }
+        mine.extend(self.nodes.iter().map(|n| n.urls.join(" ")));
+        json!([
+            { "key": "nodes", "label": "My nodes", "type": "lines", "value": mine.join("\n"),
+              "placeholder": "http://….onion  or  https://node.example.org",
+              "help": "Routstr nodes to use first, one per line: https://… or http://….onion. Another address of the same node may follow on the same line after a space." },
+            { "key": "publicNodes", "label": "Also use the public nodes", "type": "bool", "value": self.builtin.unwrap_or(self.nodes.is_empty()),
+              "help": format!("{} public nodes that announced themselves on Nostr. Off: only your nodes answer.", builtin_nodes().len()) },
+            { "key": "maxPerRequest", "label": "Most per answer (sats)", "type": "number", "value": self.max_per_request, "min": 1, "max": MAX_PER_REQUEST,
+              "help": "A node is paid up front for the longest answer it could give, and sends back the change. A model that could cost more than this per answer isn't used." },
+        ])
+    }
+
+    /// This config with the settings from AI Gateway applied (only the keys given), checked.
+    pub fn with_settings(&self, v: &Value) -> Result<Config, String> {
+        let o = v.as_object().ok_or("settings must be an object")?;
+        let mut c = self.clone();
+        // Pinned to what the settings showed, so adding a node doesn't drop the public list.
+        c.builtin = Some(self.builtin.unwrap_or(self.nodes.is_empty()));
+        for (k, val) in o {
+            match k.as_str() {
+                "nodes" => {
+                    let text = val.as_str().ok_or("My nodes: expected text")?;
+                    if text.len() > 16_384 {
+                        return Err("My nodes: too long".into());
+                    }
+                    let mut nodes = vec![];
+                    for (n, line) in text.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate() {
+                        let mut urls = vec![];
+                        for u in line.split_whitespace() {
+                            urls.push(check_node(u).map_err(|e| format!("My nodes, line {}: {e}", n + 1))?);
+                        }
+                        if urls.len() > 4 {
+                            return Err(format!("My nodes, line {}: at most 4 addresses per node", n + 1));
+                        }
+                        nodes.push(NodeCfg { name: String::new(), urls });
+                    }
+                    if nodes.len() > MAX_NODES {
+                        return Err(format!("My nodes: at most {MAX_NODES}"));
+                    }
+                    // The list shown folds the older single-node setting in; saving keeps it there.
+                    c.node = String::new();
+                    c.alternates = vec![];
+                    c.nodes = nodes;
+                }
+                "publicNodes" => c.builtin = Some(val.as_bool().ok_or("Also use the public nodes: expected on or off")?),
+                "maxPerRequest" => {
+                    let m = val.as_u64().filter(|m| (1..=MAX_PER_REQUEST).contains(m)).ok_or(format!("Most per answer: a whole number from 1 to {MAX_PER_REQUEST}"))?;
+                    c.max_per_request = m;
+                }
+                other => return Err(format!("unknown setting {other}")),
+            }
+        }
+        if c.node_list().is_empty() {
+            return Err("No node left: add one under My nodes, or use the public nodes".into());
+        }
+        Ok(c)
+    }
 }
+
+/// The most "Most per answer" may be set to, in sats.
+pub const MAX_PER_REQUEST: u64 = 100_000;
 
 pub const MAX_TOKENS: u64 = 8192;
 pub const ROLES: [&str; 5] = ["system", "user", "assistant", "tool", "function"];
@@ -1208,6 +1282,7 @@ impl<D: Deps> Engine<D> {
             "ready": ready,
             "setup": setup,
             "note": "Paid per answer with Cashu e-cash, over Tor: the Routstr node and the provider behind it read the prompt, but don't learn who sent it. Any node that has the model and takes your mint answers; another is tried when one fails.",
+            "settings": self.cfg.settings(),
             "stats": { "requests": s.requests, "spent": s.spent, "overcharged": s.overcharged, "unit": self.cfg.unit, "left": grant["left"], "lastError": s.last_error, "node": names.join(", "), "nodes": names.len(), "known": self.nodes.len() },
         })
     }
@@ -1720,6 +1795,46 @@ mod tests {
         let d = e.describe();
         let fund = d["setup"].as_array().unwrap().iter().find(|s| s["label"] == "Fund it").cloned().unwrap();
         assert_eq!(fund["value"], "https://cashu.cz");
+    }
+
+    #[test]
+    fn settings_pick_own_nodes_and_can_leave_the_public_list_out() {
+        let base = Config::default();
+        let s = base.settings();
+        assert_eq!(s[0]["key"], "nodes");
+        assert_eq!(s[1]["value"], true, "no nodes of my own: the public list is used");
+        assert_eq!(s[2]["value"], 200);
+
+        // My node first, then the public ones.
+        let c = base.with_settings(&json!({ "nodes": "http://mine.onion  https://mine.example.org\n\n" })).unwrap();
+        let l = c.node_list();
+        assert_eq!(l[0].urls, vec!["http://mine.onion", "https://mine.example.org"]);
+        assert_eq!(l.len(), 1 + builtin_nodes().len());
+        assert_eq!(c.settings()[0]["value"], "http://mine.onion https://mine.example.org");
+
+        // Only mine.
+        let only = c.with_settings(&json!({ "publicNodes": false, "maxPerRequest": 500 })).unwrap();
+        assert_eq!(only.node_list().len(), 1);
+        assert_eq!(only.max_per_request, 500);
+        assert_eq!(only.settings()[1]["value"], false);
+
+        // What would leave no node, or point inside a network, or isn't a setting, is refused.
+        assert!(only.with_settings(&json!({ "nodes": "" })).unwrap_err().contains("No node left"));
+        assert!(base.with_settings(&json!({ "nodes": "http://127.0.0.1:8000" })).unwrap_err().contains("line 1"));
+        assert!(base.with_settings(&json!({ "nodes": "http://[fdb0::1]:8000" })).is_err());
+        assert!(base.with_settings(&json!({ "maxPerRequest": 0 })).is_err());
+        assert!(base.with_settings(&json!({ "maxPerRequest": MAX_PER_REQUEST + 1 })).is_err());
+        assert!(base.with_settings(&json!({ "mint": "https://evil.example.org" })).is_err());
+
+        // A config.json from before: nodes listed and no `builtin` means only those, as it did.
+        let old: Config = serde_json::from_value(json!({ "nodes": [{ "urls": ["http://old.onion"] }] })).unwrap();
+        assert_eq!(old.node_list().len(), 1);
+        // The older single node shows in the list and is kept when saved.
+        let legacy = Config { node: "http://legacy.onion".into(), alternates: vec!["https://legacy.example.org".into()], ..Config::default() };
+        let v = legacy.settings()[0]["value"].as_str().unwrap().to_string();
+        let saved = legacy.with_settings(&json!({ "nodes": v })).unwrap();
+        assert_eq!(saved.node, "");
+        assert_eq!(saved.node_list()[0].urls, vec!["http://legacy.onion", "https://legacy.example.org"]);
     }
 
     #[test]

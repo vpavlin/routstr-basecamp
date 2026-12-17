@@ -10,7 +10,8 @@
 //! worker, and `describe`/`models` answer from what it last saw.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -37,6 +38,9 @@ pub trait RoutstrCoreModule: Send + Sync + 'static {
     fn cancel(&self, job: String) -> String;
     /// Checks again now: the grant, the node, change left over. A job.
     fn refresh(&self) -> String;
+    /// Changes settings (the `settings` describe() lists, by key): `{ ok, settings }` or
+    /// `{ ok: false, error }`. Saved at once; in use as soon as no request is running.
+    fn configure(&self, settings: String) -> String;
 
     fn on_context_ready(&self, _ctx: &RustModuleContext) {}
 }
@@ -69,9 +73,18 @@ struct Job {
     alive: bool,
 }
 
+type Eng = Engine<Shared>;
+
 #[derive(Default)]
 pub struct RoutstrCoreImpl {
-    engine: OnceLock<Arc<Engine<Ipc>>>,
+    engine: Arc<RwLock<Option<Arc<Eng>>>>,
+    /// Held (shared) by every chat and refresh while it runs; taken alone to swap in an engine
+    /// with new settings, so two engines never write the payment records at once.
+    gate: Arc<RwLock<()>>,
+    /// Settings saved but not in use yet (a request was running), numbered so a newer change
+    /// made while one is being applied isn't lost.
+    pending: Arc<std::sync::Mutex<Option<(u64, Config)>>>,
+    dir: OnceLock<PathBuf>,
     callers: std::sync::Mutex<Callers>,
     jobs: Arc<std::sync::Mutex<HashMap<String, Job>>>,
     kick: OnceLock<std::sync::mpsc::Sender<()>>,
@@ -109,8 +122,15 @@ impl RoutstrCoreImpl {
         }
     }
 
-    fn engine(&self) -> Result<Arc<Engine<Ipc>>, String> {
-        self.engine.get().cloned().ok_or_else(|| "starting".to_string())
+    fn engine(&self) -> Result<Arc<Eng>, String> {
+        current(&self.engine)
+    }
+
+    /// Runs `f` on the engine in use, holding the gate: a settings change waits for it.
+    fn gated<T>(slot: &Arc<RwLock<Option<Arc<Eng>>>>, gate: &Arc<RwLock<()>>, f: impl FnOnce(&Eng) -> Result<T, String>) -> Result<T, String> {
+        let _g = gate.read().unwrap_or_else(|p| p.into_inner());
+        let e = current(slot)?;
+        f(&e)
     }
 
     /// `f` gets a check that turns true once the caller cancelled the job.
@@ -160,7 +180,10 @@ impl RoutstrCoreModule for RoutstrCoreImpl {
         }
         match self.engine() {
             Ok(e) => {
-                let d = e.describe();
+                let mut d = e.describe();
+                if let Some((_, p)) = self.pending.lock().unwrap().as_ref() {
+                    d["settings"] = p.settings();
+                }
                 // Not ready yet (waiting for the user in Cashu Wallet, say): look again now rather than at the
                 // next timer, so the gateway's card follows within seconds. At most every 5 s.
                 if d["ready"] != true {
@@ -203,7 +226,8 @@ impl RoutstrCoreModule for RoutstrCoreImpl {
         if let Err(x) = crate::engine::outgoing(&input, e.cfg.default_max_tokens) {
             return err(&x);
         }
-        self.job_start(&who, move |c| e.chat_cancellable(&input, c))
+        let (slot, gate) = (self.engine.clone(), self.gate.clone());
+        self.job_start(&who, move |c| Self::gated(&slot, &gate, |e| e.chat_cancellable(&input, c)))
     }
 
     fn job(&self, job: String) -> String {
@@ -236,15 +260,46 @@ impl RoutstrCoreModule for RoutstrCoreImpl {
 
     fn refresh(&self) -> String {
         let Some(who) = self.who() else { return err("not authorized") };
-        let e = match self.engine() {
-            Ok(e) => e,
+        if let Err(x) = self.engine() {
+            return err(&x);
+        }
+        let (slot, gate) = (self.engine.clone(), self.gate.clone());
+        self.job_start(&who, move |_| {
+            let ready = Self::gated(&slot, &gate, |e| Ok(e.refresh()))?;
+            emit_changed("ready");
+            Ok(json!({ "ready": ready }))
+        })
+    }
+
+    fn configure(&self, settings: String) -> String {
+        if self.who().is_none() {
+            return err("not authorized");
+        }
+        let (e, dir) = match (self.engine(), self.dir.get()) {
+            (Ok(e), Some(d)) => (e, d.clone()),
+            _ => return err("starting"),
+        };
+        let v: Value = match serde_json::from_str(&settings) {
+            Ok(v) => v,
+            Err(x) => return err(&format!("settings: {x}")),
+        };
+        let mut pending = self.pending.lock().unwrap();
+        let (n, base) = pending.clone().map(|(n, c)| (n + 1, c)).unwrap_or_else(|| (1, e.cfg.clone()));
+        let c = match base.with_settings(&v) {
+            Ok(c) => c,
             Err(x) => return err(&x),
         };
-        self.job_start(&who, move |_| {
-            let ready = e.refresh();
-            emit_changed("ready");
-            Ok(e.describe().as_object().map(|_| json!({ "ready": ready })).unwrap_or_default())
-        })
+        if let Err(x) = save_config(&dir, &c) {
+            return err(&format!("could not save the settings: {x}"));
+        }
+        let shown = c.settings();
+        *pending = Some((n, c));
+        drop(pending);
+        if let Some(k) = self.kick.get() {
+            let _ = k.send(());
+        }
+        emit_changed("settings");
+        ok(json!({ "settings": shown }))
     }
 
     fn on_context_ready(&self, ctx: &RustModuleContext) {
@@ -253,17 +308,36 @@ impl RoutstrCoreModule for RoutstrCoreImpl {
         *self.callers.lock().unwrap() = callers.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         // config.json beside the state changes the defaults (node, mint, limits).
         let cfg: Config = std::fs::read_to_string(dir.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).map_err(|e| eprintln!("[routstr] config.json: {e}")).ok()).unwrap_or_default();
-        match Engine::open(Ipc::default(), cfg, dir.join("state.json")) {
+        let _ = self.dir.set(dir.clone());
+        let deps = Shared::default();
+        match Engine::open(deps.clone(), cfg, dir.join("state.json")) {
             Ok(e) => {
-                let e = Arc::new(e);
-                let _ = self.engine.set(e.clone());
+                *self.engine.write().unwrap() = Some(Arc::new(e));
                 let (tx, rx) = std::sync::mpsc::channel::<()>();
                 let _ = self.kick.set(tx);
+                let (slot, gate, pending) = (self.engine.clone(), self.gate.clone(), self.pending.clone());
                 // The host refuses calls to other modules from inside this hook: start a moment later.
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(3));
                     loop {
-                        let ready = e.refresh();
+                        // New settings: once no request runs, an engine with them takes over (it
+                        // reads the payment records the old one saved).
+                        let next = pending.lock().unwrap().clone();
+                        if let Some((n, cfg)) = next {
+                            let _alone = gate.write().unwrap_or_else(|p| p.into_inner());
+                            match Engine::open(deps.clone(), cfg, dir.join("state.json")) {
+                                Ok(n) => {
+                                    *slot.write().unwrap() = Some(Arc::new(n));
+                                    eprintln!("[routstr] new settings in use");
+                                }
+                                Err(x) => eprintln!("[routstr] new settings: {x}"),
+                            }
+                            let mut p = pending.lock().unwrap();
+                            if p.as_ref().is_some_and(|(m, _)| *m == n) {
+                                *p = None;
+                            }
+                        }
+                        let ready = Self::gated(&slot, &gate, |e| Ok(e.refresh())).unwrap_or(false);
                         emit_changed("ready");
                         let wait = if ready { Duration::from_secs(60) } else { Duration::from_secs(20) };
                         let _ = rx.recv_timeout(wait);
@@ -285,6 +359,37 @@ impl AboutToUnload for RoutstrCoreImpl {
 #[no_mangle]
 pub extern "Rust" fn logos_module_install() {
     logos_install!(RoutstrCoreImpl);
+}
+
+fn current(slot: &RwLock<Option<Arc<Eng>>>) -> Result<Arc<Eng>, String> {
+    slot.read().unwrap_or_else(|p| p.into_inner()).clone().ok_or_else(|| "starting".to_string())
+}
+
+/// config.json, written whole and replaced at once (it is read at every start).
+fn save_config(dir: &std::path::Path, c: &Config) -> Result<(), String> {
+    let f = dir.join("config.json");
+    let tmp = dir.join("config.json.tmp");
+    let body = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &f).map_err(|e| e.to_string())
+}
+
+/// One set of module clients for every engine (a settings change opens a new engine).
+#[derive(Clone, Default)]
+pub struct Shared(Arc<Ipc>);
+
+impl Deps for Shared {
+    fn http(&self, method: &str, url: &str, headers: &[(String, String)], body: &[u8], isolation: &str) -> Result<Answer, String> {
+        self.0.http(method, url, headers, body, isolation)
+    }
+    fn wallet(&self, method: &str, args: &[Value]) -> Result<Value, String> {
+        self.0.wallet(method, args)
+    }
 }
 
 /// The other modules, called asynchronously and waited for on this (worker) thread.

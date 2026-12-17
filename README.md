@@ -34,7 +34,9 @@ the Package Manager.
 ## How it works
 
 - The connector speaks `ai-connector/1` to `ai_gateway_core`. The calls are
-  `describe`, `models`, `chat`, `job`, `cancel` and `refresh` (see `rust-lib/src/glue.rs`).
+  `describe`, `models`, `chat`, `job`, `cancel`, `refresh` and `configure` (see `rust-lib/src/glue.rs`).
+  `describe` lists the connector's `settings`; AI Gateway shows them on the connector's card and
+  sends a change to `configure`.
 - A request is an OpenAI-style chat request sent to a node's `/v1/chat/completions` with a Cashu
   token in the `X-Cashu` header (RIP-01). The change comes back in the same header. Change that got
   lost is asked for again at `/v1/balance/refund`.
@@ -42,20 +44,21 @@ the Package Manager.
   per request. It can spend nothing else in the wallet and sees nothing else of it.
 - Nodes are tried only if they accept the grant's mint (from their `/v1/info`).
 
-### Configuration
+### Settings
 
-The defaults can be changed in `config.json` in the module's data folder (Basecamp's
-`module_data/routstr_core/…`):
+AI Gateway → Connectors → Routstr → **Settings**:
 
-| Key | Default | Meaning |
+| Setting | Default | Meaning |
 |---|---|---|
-| `nodes` | built-in list | nodes to use: `[{ "name", "urls": [onion, https…] }]` |
-| `node`, `alternates` | – | a single node (and its other addresses) to use first |
-| `mint` | any | only pay from this mint |
-| `unit` | `sat` | Cashu unit |
-| `weekly_limit` | `1000` | the grant it asks Cashu Wallet for |
-| `max_per_request` | `200` | the most one request may cost |
-| `default_max_tokens` | `1024` | when the caller doesn't say |
+| My nodes | – | nodes to use first, one per line (`https://…` or `http://….onion`; another address of the same node after a space on the same line) |
+| Also use the public nodes | on | the built-in list of public nodes; off: only your nodes answer |
+| Most per answer | 200 sat | the most one request may cost (a node is prepaid for the longest answer, change comes back) |
+
+A change is saved at once and in use as soon as no request is running.
+
+The connector keeps them in `config.json` in its data folder (`module_data/routstr_core/…`), which
+also takes a few settings without a field: `mint` (only pay from this mint), `weeklyLimit` (the grant
+it asks Cashu Wallet for, 1000 sat) and `defaultMaxTokens` (1024, when the caller doesn't say).
 
 ## Run a node (sell inference)
 
